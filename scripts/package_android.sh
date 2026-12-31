@@ -66,10 +66,20 @@ fi
 # Sanity checks on the staged binaries: correct ELF machine, 16 KB page
 # alignment for the executable and shared library.
 if [[ -x "$READELF" ]]; then
-  "$READELF" -h "$STAGE/bin/ppocrv6_ocr" | grep -q "AArch64\|ARM" || {
-    echo "unexpected ELF machine in $STAGE/bin/ppocrv6_ocr" >&2; exit 1; }
+  case "$ABI" in
+    arm64-v8a)   EXPECT="AArch64" ;;
+    armeabi-v7a) EXPECT="ARM" ;;
+    x86_64)      EXPECT="Advanced Micro Devices X86-64" ;;
+    x86)         EXPECT="Intel 80386" ;;
+  esac
+  HEADER="$("$READELF" -h "$STAGE/bin/ppocrv6_ocr")"
+  if [[ "$HEADER" != *"$EXPECT"* ]]; then
+    echo "unexpected ELF machine in $STAGE/bin/ppocrv6_ocr (expected $EXPECT)" >&2
+    exit 1
+  fi
   for bin in "$STAGE/bin/ppocrv6_ocr" "$STAGE/lib/libppocrv6_ocr.so"; do
-    if ! "$READELF" -l "$bin" | awk '/LOAD/ { if ($NF != "0x4000") bad=1 } END { exit bad }'; then
+    LOADS="$("$READELF" -l "$bin")"
+    if ! awk '/LOAD/ { if ($NF != "0x4000") bad=1 } END { exit bad }' <<< "$LOADS"; then
       echo "warning: $bin is not 16 KB page aligned" >&2
     fi
   done
