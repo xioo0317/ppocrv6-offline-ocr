@@ -11,6 +11,9 @@ endif()
 option(PPOCRV6_BUILD_CLI "Build the ppocrv6_ocr command line tool" ON)
 option(PPOCRV6_BUILD_TESTS "Build the CTest smoke test" ON)
 option(PPOCRV6_BUILD_SHARED "Build libppocrv6_ocr as a shared library" OFF)
+if(ANDROID)
+  set(PPOCRV6_BUILD_TESTS OFF CACHE BOOL "CTest smoke test (not runnable on Android)" FORCE)
+endif()
 
 # ---------------------------------------------------------------------------
 # OpenCV (image IO, resize, warpPerspective, contours, minAreaRect)
@@ -30,12 +33,16 @@ if(NOT ONNXRUNTIME_ROOT)
   endif()
 endif()
 
+# NO_CMAKE_FIND_ROOT_PATH: the Android toolchain otherwise restricts the search
+# to the NDK sysroot and ignores ONNXRUNTIME_ROOT.
 find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
   HINTS ${ONNXRUNTIME_ROOT} /usr/local /usr
-  PATH_SUFFIXES include include/onnxruntime include/onnxruntime/core/session)
+  PATH_SUFFIXES include include/onnxruntime include/onnxruntime/core/session
+  NO_CMAKE_FIND_ROOT_PATH)
 find_library(ONNXRUNTIME_LIBRARY onnxruntime
   HINTS ${ONNXRUNTIME_ROOT} /usr/local /usr
-  PATH_SUFFIXES lib lib64)
+  PATH_SUFFIXES lib lib64
+  NO_CMAKE_FIND_ROOT_PATH)
 if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY)
   message(FATAL_ERROR
     "ONNX Runtime C++ was not found. Download the official archive and pass "
@@ -79,8 +86,10 @@ if(PPOCRV6_BUILD_SHARED)
 endif()
 # Let the built binaries find libonnxruntime.so when ORT is not in the loader path.
 get_filename_component(ORT_LIB_DIR "${ONNXRUNTIME_LIBRARY}" DIRECTORY)
+# Override when packaging, e.g. -DPPOCRV6_BUILD_RPATH='$ORIGIN'
+set(PPOCRV6_BUILD_RPATH "${ORT_LIB_DIR}" CACHE STRING "BUILD_RPATH used for built targets")
 set_target_properties(ppocrv6_ocr PROPERTIES
-  BUILD_RPATH "${ORT_LIB_DIR}"
+  BUILD_RPATH "${PPOCRV6_BUILD_RPATH}"
   INSTALL_RPATH "$ORIGIN")
 # NOTE: official ONNX Runtime releases ship libonnxruntime.so (shared).
 # For a fully static internal package, build onnxruntime with
@@ -93,7 +102,7 @@ if(PPOCRV6_BUILD_CLI)
   add_executable(ppocrv6_ocr_cli src/main.cpp)
   set_target_properties(ppocrv6_ocr_cli PROPERTIES OUTPUT_NAME ppocrv6_ocr)
   target_link_libraries(ppocrv6_ocr_cli PRIVATE ppocrv6_ocr)
-  set_target_properties(ppocrv6_ocr_cli PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}")
+  set_target_properties(ppocrv6_ocr_cli PROPERTIES BUILD_RPATH "${PPOCRV6_BUILD_RPATH}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -103,7 +112,7 @@ if(PPOCRV6_BUILD_TESTS)
   enable_testing()
   add_executable(ppocrv6_ocr_test tests/test_ocr.cpp)
   target_link_libraries(ppocrv6_ocr_test PRIVATE ppocrv6_ocr)
-  set_target_properties(ppocrv6_ocr_test PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}")
+  set_target_properties(ppocrv6_ocr_test PROPERTIES BUILD_RPATH "${PPOCRV6_BUILD_RPATH}")
   add_test(NAME ocr_sample COMMAND ppocrv6_ocr_test
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()

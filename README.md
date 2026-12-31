@@ -158,6 +158,37 @@ target_link_libraries(your_app PRIVATE ppocrv6::ocr) # 自动带上 OpenCV 与 O
 - 模型文件不编进二进制，作为外部资源随包分发即可；路径可配置，方便热更新。
 - `OcrEngine` 加载一次模型后复用，单次 `run()` 无需重新初始化；一个实例不要跨线程并发调用，多线程请每线程一个实例。
 
+## Android 交叉编译与集成
+
+Android 端同样只依赖 OpenCV + ONNX Runtime，NDK 直接交叉编译，不引入 Java/JNI 代码；`libppocrv6_ocr.a` 可被 APK 的 native 工程直接链接。
+
+```bash
+# 1) Android NDK（r26+，默认路径 /opt/android-ndk）
+export ANDROID_NDK_ROOT=/opt/android-ndk
+
+# 2) 指定 ABI 的 OpenCV 静态库（core/imgproc/imgcodecs，NDK 编译，脚本会下载 4.10.0 源码）
+scripts/build_opencv_android.sh arm64-v8a
+
+# 3) ONNX Runtime Android 版（Maven Central 官方 AAR，含 headers/ 与 jni/<abi>/libonnxruntime.so）
+scripts/fetch_ort_android.sh arm64-v8a 1.32.0
+
+# 4) 交叉编译本工具包
+scripts/build_android.sh arm64-v8a
+# 产物：build-android-arm64-v8a/libppocrv6_ocr.a、build-android-arm64-v8a/ppocrv6_ocr
+```
+
+- ABI：`arm64-v8a`（默认）/ `armeabi-v7a`，最低 API 24（Android 7.0）。
+- 共享库 / CLI 链接时带 `-Wl,-z,max-page-size=16384`，满足 Android 15+ 的 16 KB 页对齐要求。
+- 集成到 APK：把 `libonnxruntime.so` 与 NDK 的 `libc++_shared.so` 放进 `jniLibs/<abi>/`，CMake 里链接 `libppocrv6_ocr.a`（或 `-DPPOCRV6_BUILD_SHARED=ON` 得到的 `libppocrv6_ocr.so`），`minSdk 24`，`abiFilters "arm64-v8a"`。
+- 在设备/模拟器上跑 CLI：
+
+```bash
+adb push ppocrv6_ocr libonnxruntime.so libc++_shared.so models tests/sample_zh.png /data/local/tmp/ppocrv6/
+adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=. ./ppocrv6_ocr --input sample_zh.png"
+```
+
+说明：Android 的链接器不读 `DT_RPATH`，运行时用 `LD_LIBRARY_PATH=.` 指定库目录；模型默认从可执行文件同级的 `models/` 读取（也可用 `PPOCRV6_MODEL_DIR` 覆盖）。
+
 ## 验证
 
 测试环境：5 核 CPU、1280×760 中文截图（`tests/sample_zh.png`，含标题、正文、表格、金额、页脚共 19 行文字）。

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -39,12 +40,19 @@ void printUsage(const char* prog) {
       << "  PPOCRV6_MODEL_DIR         directory holding the two .onnx files and the dict\n";
 }
 
-std::string defaultModelPath(const char* file_name) {
+std::string defaultModelPath(const char* file_name, const std::string& argv0) {
   const char* dir = std::getenv("PPOCRV6_MODEL_DIR");
   if (dir != nullptr && dir[0] != '\0') {
     return std::string(dir) + "/" + file_name;
   }
-  return std::string("models/") + file_name;
+  // 1) models/ relative to the current working directory
+  const std::string cwd_relative = std::string("models/") + file_name;
+  if (std::filesystem::exists(cwd_relative)) return cwd_relative;
+  // 2) models/ next to the executable (useful for portable / Android packages)
+  const std::string exe_relative =
+      (std::filesystem::absolute(argv0).parent_path() / "models" / file_name).string();
+  if (std::filesystem::exists(exe_relative)) return exe_relative;
+  return cwd_relative;
 }
 
 double parseDouble(const char* value, const char* name) {
@@ -95,9 +103,10 @@ int main(int argc, char** argv) {
   std::string output_path;
   bool pretty = false;
   ppocrv6::OcrOptions options;
-  options.det_model_path = defaultModelPath("PP-OCRv6_det_small.onnx");
-  options.rec_model_path = defaultModelPath("PP-OCRv6_rec_small.onnx");
-  options.dict_path = defaultModelPath("ppocrv6_dict.txt");
+  const std::string argv0 = (argc > 0 && argv[0] != nullptr) ? argv[0] : "ppocrv6_ocr";
+  options.det_model_path = defaultModelPath("PP-OCRv6_det_small.onnx", argv0);
+  options.rec_model_path = defaultModelPath("PP-OCRv6_rec_small.onnx", argv0);
+  options.dict_path = defaultModelPath("ppocrv6_dict.txt", argv0);
 
   try {
     for (int i = 1; i < argc; ++i) {
