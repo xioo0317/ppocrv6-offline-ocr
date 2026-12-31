@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux x86_64 (build + test)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libopencv-dev patchelf
+
+      - name: Fetch ONNX Runtime
+        run: scripts/fetch_onnxruntime.sh 1.32.0 "$HOME/.cache/ppocrv6/ort-linux"
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DONNXRUNTIME_ROOT="$HOME/.cache/ppocrv6/ort-linux"
+          cmake --build build -j"$(nproc)"
+
+      - name: Run CTest
+        run: ctest --test-dir build --output-on-failure
+
+      - name: CLI smoke test (single image -> text, coords, confidence)
+        run: |
+          ./build/ppocrv6_ocr --input tests/sample_zh.png --output /tmp/ci_result.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/ci_result.json"))
+          assert d["count"] == 19, f"expected 19 text items, got {d['count']}"
+          for item in d["results"]:
+              assert set(("text", "score", "box")) <= set(item)
+              assert len(item["box"]) == 4
+              assert 0.0 <= item["score"] <= 1.0
+          assert any("离线" in item["text"] for item in d["results"])
+          print("CLI smoke test OK:", d["count"], "items,", d["elapse_ms"], "ms")
+          PY
+
+  android:
+    name: Android ${{ matrix.abi }} (cross-compile)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a]
+    env:
+      ABI: ${{ matrix.abi }}
+      CACHE_ROOT: ${{ github.workspace }}/.cache/ppocrv6
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/setup-android-ndk
+
+      - name: Cache OpenCV source tarball
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CACHE_ROOT }}/opencv-4.10.0.tar.gz
+          key: opencv-src-4.10.0
+
+      - name: Cache static OpenCV for Android
+        id: opencv-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CACHE_ROOT }}/opencv-android-${{ matrix.abi }}
+          key: opencv-4.10.0-android-${{ matrix.abi }}-${{ hashFiles('scripts/build_opencv_android.sh') }}
+
+      - name: Build OpenCV for Android (static)
+        if: steps.opencv-cache.outputs.cache-hit != 'true'
+        run: |
+          OPENCV_SRC_CACHE="$CACHE_ROOT" bash scripts/build_opencv_android.sh \
+            "$ABI" "$CACHE_ROOT/opencv-android-$ABI" "$CACHE_ROOT/opencv-4.10.0"
+
+      - name: Fetch ONNX Runtime for Android
+        run: |
+          scripts/fetch_ort_android.sh "$ABI" 1.32.0 "$CACHE_ROOT/ort-android/$ABI"
+
+      - name: Build static library + CLI
+        env:
+          OPENCV_ANDROID_DIR: ${{ env.CACHE_ROOT }}/opencv-android-${{ matrix.abi }}
+          ORT_ANDROID_DIR: ${{ env.CACHE_ROOT }}/ort-android/${{ matrix.abi }}
+        run: scripts/build_android.sh "$ABI"
+
+      - name: Build shared library
+        env:
+          PPOCRV6_ANDROID_SHARED: "1"
+          OPENCV_ANDROID_DIR: ${{ env.CACHE_ROOT }}/opencv-android-${{ matrix.abi }}
+          ORT_ANDROID_DIR: ${{ env.CACHE_ROOT }}/ort-android/${{ matrix.abi }}
+        run: scripts/build_android.sh "$ABI"
+
+      - name: Package and verify ELF (arch, 16 KB page alignment)
+        env:
+          ORT_ANDROID_DIR: ${{ env.CACHE_ROOT }}/ort-android/${{ matrix.abi }}
+        run: |
+          scripts/package_android.sh "$ABI" 0.0.0-ci "$RUNNER_TEMP/dist"
+          tar -tzf "$RUNNER_TEMP/dist/ppocrv6-ocr-android-$ABI-v0.0.0-ci.tar.gz"
+
+      - name: Upload CI package
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.abi }}-ci
+          path: ${{ runner.temp }}/dist/ppocrv6-ocr-android-${{ matrix.abi }}-v0.0.0-ci.tar.gz
+          retention-days: 7
+          if-no-files-found: error

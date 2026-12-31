@@ -9,3 +9,5 @@ cmake-build-*/
 .idea/
 release/
 build-android-*/
+build-linux*/
+.cache/

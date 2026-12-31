@@ -1,0 +1,37 @@
+name: Setup Android NDK
+description: >-
+  Use the Android NDK preinstalled on the GitHub-hosted runner, or download a
+  pinned NDK release when it is missing. Exports ANDROID_NDK_ROOT.
+
+inputs:
+  version:
+    description: NDK release to download as a fallback (e.g. r27c)
+    required: false
+    default: r27c
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve NDK
+      shell: bash
+      env:
+        NDK_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -f "$ANDROID_NDK_LATEST_HOME/source.properties" ]]; then
+          NDK="$ANDROID_NDK_LATEST_HOME"
+        elif [[ -n "${ANDROID_NDK_HOME:-}" && -f "$ANDROID_NDK_HOME/source.properties" ]]; then
+          NDK="$ANDROID_NDK_HOME"
+        else
+          NDK="$RUNNER_TEMP/android-ndk-${NDK_VERSION}"
+          if [[ ! -f "$NDK/source.properties" ]]; then
+            echo ">> downloading Android NDK ${NDK_VERSION}"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/ndk.zip" \
+              "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+            unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+            rm -f "$RUNNER_TEMP/ndk.zip"
+          fi
+        fi
+        echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+        echo "Using Android NDK: $NDK"
+        cat "$NDK/source.properties"

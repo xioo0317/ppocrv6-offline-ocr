@@ -40,6 +40,15 @@ void printUsage(const char* prog) {
       << "  PPOCRV6_MODEL_DIR         directory holding the two .onnx files and the dict\n";
 }
 
+std::filesystem::path executableDir(const std::string& argv0) {
+#if defined(__linux__) || defined(__ANDROID__)
+  std::error_code ec;
+  const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (!ec && !self.empty()) return self.parent_path();
+#endif
+  return std::filesystem::absolute(argv0).parent_path();
+}
+
 std::string defaultModelPath(const char* file_name, const std::string& argv0) {
   const char* dir = std::getenv("PPOCRV6_MODEL_DIR");
   if (dir != nullptr && dir[0] != '\0') {
@@ -48,10 +57,14 @@ std::string defaultModelPath(const char* file_name, const std::string& argv0) {
   // 1) models/ relative to the current working directory
   const std::string cwd_relative = std::string("models/") + file_name;
   if (std::filesystem::exists(cwd_relative)) return cwd_relative;
-  // 2) models/ next to the executable (useful for portable / Android packages)
-  const std::string exe_relative =
-      (std::filesystem::absolute(argv0).parent_path() / "models" / file_name).string();
-  if (std::filesystem::exists(exe_relative)) return exe_relative;
+  // 2) models/ next to the executable, or one level above it for the release
+  //    layout <root>/bin/ppocrv6_ocr + <root>/models/
+  const std::filesystem::path exe_dir = executableDir(argv0);
+  for (const auto& candidate :
+       {exe_dir / "models" / file_name, exe_dir.parent_path() / "models" / file_name}) {
+    std::error_code ec;
+    if (std::filesystem::exists(candidate, ec)) return candidate.string();
+  }
   return cwd_relative;
 }
 

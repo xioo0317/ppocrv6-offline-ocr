@@ -183,11 +183,58 @@ scripts/build_android.sh arm64-v8a
 - 在设备/模拟器上跑 CLI：
 
 ```bash
-adb push ppocrv6_ocr libonnxruntime.so libc++_shared.so models tests/sample_zh.png /data/local/tmp/ppocrv6/
-adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=. ./ppocrv6_ocr --input sample_zh.png"
+# 发布包解压后整包推送（内部结构：bin/、lib/、models/、tests/）
+adb push ppocrv6-ocr-android-arm64-v8a-v1.0.0 /data/local/tmp/ppocrv6
+adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr --input tests/sample_zh.png"
 ```
 
-说明：Android 的链接器不读 `DT_RPATH`，运行时用 `LD_LIBRARY_PATH=.` 指定库目录；模型默认从可执行文件同级的 `models/` 读取（也可用 `PPOCRV6_MODEL_DIR` 覆盖）。
+说明：Android 的链接器不读 `DT_RPATH`，运行时用 `LD_LIBRARY_PATH=lib` 指定库目录；模型查找顺序为 `PPOCRV6_MODEL_DIR` → 当前目录 `models/` → 可执行文件同级 `models/` → 可执行文件上级 `models/`（对应发布包的 `bin/` + `models/` 布局）。
+
+## CI 与自动发布（正式版）
+
+仓库内置两条 GitHub Actions 工作流，全部使用官方 runner，不依赖任何私有密钥：
+
+| 工作流 | 触发条件 | 内容 |
+| --- | --- | --- |
+| `.github/workflows/ci.yml` | push `main`、PR、手动 | Linux：编译 + `ctest` + CLI 冒烟（校验 19 项文字/坐标/置信度）；Android：`arm64-v8a` / `armeabi-v7a` 交叉编译静态库、共享库、CLI，打包并检查 ELF 架构与 16 KB 页对齐 |
+| `.github/workflows/release.yml` | push `vX.Y.Z` tag 或手动填写已存在 tag | 构建 Linux x86_64（静态 OpenCV，随包仅依赖 `libonnxruntime.so`）+ Android 双 ABI，跑测试并校验打包产物可独立运行 → 生成 `SHA256SUMS.txt` → 创建/更新 GitHub Release（**正式版**：非草稿、非预发布、设为 Latest） |
+
+### 发布一个正式版
+
+```bash
+# 1) 将 CMakeLists.txt 的 project(VERSION) 改为新版本号并提交
+git commit -am "Release v1.2.3" && git push origin main
+
+# 2) 打 tag 并推送，即自动开始构建与发布
+git tag v1.2.3
+git push origin v1.2.3
+```
+
+- 只接受 `vMAJOR.MINOR.PATCH` 形式（`-rc`、`-beta` 等预发布 tag 会被直接拒绝，避免误发正式版）；
+- 发布完成后见 https://github.com/xioo0317/ppocrv6-offline-ocr/releases ，资产包含：
+  `ppocrv6-ocr-linux-x86_64-vX.Y.Z.tar.gz`、`ppocrv6-ocr-android-arm64-v8a-vX.Y.Z.tar.gz`、
+  `ppocrv6-ocr-android-armeabi-v7a-vX.Y.Z.tar.gz`，以及各自的 `.sha256` 和汇总的 `SHA256SUMS.txt`；
+- 也可在 Actions → Release → Run workflow 中填写已有的 tag 手动重跑/重发（会更新同一 Release 的资产）；
+- 所有构建产物均经过测试后才发布：Linux 包解压到临时目录、切换工作目录且不设置 `LD_LIBRARY_PATH` 直接运行 CLI，校验 19 项输出；Android 包检查 `DT_NEEDED` 与 `0x4000` 页对齐。
+
+### 本地复现发布包
+
+```bash
+# Linux：静态 OpenCV -> 静态库/CLI/测试 + 共享库 -> 打包
+scripts/build_opencv_linux.sh /opt/opencv-linux-static
+scripts/fetch_onnxruntime.sh 1.32.0 /opt/ort
+scripts/build_linux.sh
+PPOCRV6_LINUX_SHARED=1 scripts/build_linux.sh
+scripts/package_linux.sh 1.2.3 release
+# 产物：release/ppocrv6-ocr-linux-x86_64-v1.2.3.tar.gz（+ .sha256）
+
+# Android：静态库/CLI、共享库 -> 打包（先准备 NDK、OpenCV、ORT，见上一节）
+PPOCRV6_ANDROID_SHARED=1 scripts/build_android.sh arm64-v8a
+scripts/package_android.sh arm64-v8a 1.2.3 release
+# 产物：release/ppocrv6-ocr-android-arm64-v8a-v1.2.3.tar.gz（+ .sha256）
+```
+
+CI 会缓存 OpenCV 源码包与静态构建结果（key 含脚本哈希与 ABI），首次构建约 5–8 分钟，之后 Android/Linux 任务通常 1–2 分钟内完成。
 
 ## 验证
 

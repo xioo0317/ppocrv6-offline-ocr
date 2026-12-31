@@ -1,0 +1,331 @@
+name: Release
+
+# 正式版自动发布：
+#   - push 形如 v1.2.3 的 tag 时自动触发；
+#   - 也可以在 Actions 页面手动触发（workflow_dispatch），填写已存在的 tag。
+# 流程：构建 Linux x86_64（静态 OpenCV）+ Android arm64-v8a / armeabi-v7a，
+# 校验产物 -> 生成校验和 -> 创建/更新 GitHub Release（正式版，非草稿、非预发布）。
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag（必须已存在，例如 v1.0.0）"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag and validate (stable vX.Y.Z only)
+        id: resolve
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release tag must look like vMAJOR.MINOR.PATCH (stable release), got '$TAG'"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          CMAKE_VERSION="$(sed -n 's/^project(ppocrv6_offline_ocr VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)"
+          if [[ "$CMAKE_VERSION" != "$VERSION" ]]; then
+            echo "::warning::CMake project VERSION is '${CMAKE_VERSION}' but release tag is '${TAG}'; package names follow the tag"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Publishing stable release for $TAG (version $VERSION)"
+
+  build-linux:
+    name: Build Linux x86_64 package
+    needs: meta
+    runs-on: ubuntu-24.04
+    env:
+      CACHE_ROOT: ${{ github.workspace }}/.cache/ppocrv6
+      ORT_LINUX_DIR: ${{ github.workspace }}/.cache/ppocrv6/ort-linux
+      OPENCV_LINUX_DIR: ${{ github.workspace }}/.cache/ppocrv6/opencv-linux-static
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patchelf binutils
+
+      - name: Cache OpenCV source tarball
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CACHE_ROOT }}/opencv-4.10.0.tar.gz
+          key: opencv-src-4.10.0
+
+      - name: Cache static OpenCV (Linux)
+        id: opencv-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.OPENCV_LINUX_DIR }}
+          key: opencv-4.10.0-linux-static-${{ runner.arch }}-${{ hashFiles('scripts/build_opencv_linux.sh') }}
+
+      - name: Build OpenCV (static)
+        if: steps.opencv-cache.outputs.cache-hit != 'true'
+        run: |
+          OPENCV_SRC_CACHE="$CACHE_ROOT" bash scripts/build_opencv_linux.sh \
+            "$OPENCV_LINUX_DIR" "$CACHE_ROOT/opencv-4.10.0"
+
+      - name: Fetch ONNX Runtime (Linux)
+        run: scripts/fetch_onnxruntime.sh 1.32.0 "$ORT_LINUX_DIR"
+
+      - name: Build static library, CLI and tests
+        run: scripts/build_linux.sh
+
+      - name: Run CTest
+        run: ctest --test-dir build-linux --output-on-failure
+
+      - name: Build shared library
+        env:
+          PPOCRV6_LINUX_SHARED: "1"
+        run: scripts/build_linux.sh
+
+      - name: Package
+        run: scripts/package_linux.sh "$VERSION" "$RUNNER_TEMP/dist"
+
+      - name: Verify package (relocatable RPATH, no OpenCV runtime dependency)
+        run: |
+          set -euo pipefail
+          PKG="$RUNNER_TEMP/verify"
+          rm -rf "$PKG" && mkdir -p "$PKG"
+          tar -xzf "$RUNNER_TEMP/dist/ppocrv6-ocr-linux-x86_64-v${VERSION}.tar.gz" -C "$PKG"
+          APP="$PKG/ppocrv6-ocr-linux-x86_64-v${VERSION}"
+          # Only the C++ runtime and the bundled ONNX Runtime may be needed at
+          # runtime; OpenCV (and its image codecs) must be linked statically.
+          for binary in "$APP/bin/ppocrv6_ocr" "$APP/lib/libppocrv6_ocr.so"; do
+            for lib in $(readelf -d "$binary" | awk '/NEEDED/ {print $NF}' | tr -d '[]'); do
+              case "$lib" in
+                libonnxruntime.so.1|libstdc++.so.6|libm.so.6|libgcc_s.so.1|libc.so.6|libpthread.so.0|libdl.so.2|librt.so.1|ld-linux-*.so.*) ;;
+                *) echo "::error::$binary has unexpected runtime dependency: $lib"; exit 1 ;;
+              esac
+            done
+          done
+          # Run from a different working directory without LD_LIBRARY_PATH:
+          # RPATH must resolve libonnxruntime and the models must be found
+          # relative to the executable.
+          ( cd /tmp && "$APP/bin/ppocrv6_ocr" --input "$APP/tests/sample_zh.png" --output "$RUNNER_TEMP/out.json" )
+          python3 - "$RUNNER_TEMP/out.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          assert d["count"] == 19, f"expected 19 text items, got {d['count']}"
+          assert all(len(r["box"]) == 4 and 0 <= r["score"] <= 1 for r in d["results"])
+          print("packaged CLI OK:", d["count"], "items")
+          PY
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            ${{ runner.temp }}/dist/ppocrv6-ocr-linux-x86_64-v${{ env.VERSION }}.tar.gz
+            ${{ runner.temp }}/dist/ppocrv6-ocr-linux-x86_64-v${{ env.VERSION }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  build-android:
+    name: Build Android ${{ matrix.abi }} package
+    needs: meta
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a]
+    env:
+      ABI: ${{ matrix.abi }}
+      CACHE_ROOT: ${{ github.workspace }}/.cache/ppocrv6
+      ORT_ANDROID_DIR: ${{ github.workspace }}/.cache/ppocrv6/ort-android/${{ matrix.abi }}
+      OPENCV_ANDROID_DIR: ${{ github.workspace }}/.cache/ppocrv6/opencv-android-${{ matrix.abi }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - uses: ./.github/actions/setup-android-ndk
+
+      - name: Cache OpenCV source tarball
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CACHE_ROOT }}/opencv-4.10.0.tar.gz
+          key: opencv-src-4.10.0
+
+      - name: Cache static OpenCV for Android
+        id: opencv-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.OPENCV_ANDROID_DIR }}
+          key: opencv-4.10.0-android-${{ matrix.abi }}-${{ hashFiles('scripts/build_opencv_android.sh') }}
+
+      - name: Build OpenCV for Android (static)
+        if: steps.opencv-cache.outputs.cache-hit != 'true'
+        run: |
+          OPENCV_SRC_CACHE="$CACHE_ROOT" bash scripts/build_opencv_android.sh \
+            "$ABI" "$OPENCV_ANDROID_DIR" "$CACHE_ROOT/opencv-4.10.0"
+
+      - name: Fetch ONNX Runtime for Android
+        run: scripts/fetch_ort_android.sh "$ABI" 1.32.0 "$ORT_ANDROID_DIR"
+
+      - name: Build static library + CLI
+        run: scripts/build_android.sh "$ABI"
+
+      - name: Build shared library
+        env:
+          PPOCRV6_ANDROID_SHARED: "1"
+        run: scripts/build_android.sh "$ABI"
+
+      - name: Package and verify ELF
+        run: |
+          scripts/package_android.sh "$ABI" "$VERSION" "$RUNNER_TEMP/dist"
+          tar -tzf "$RUNNER_TEMP/dist/ppocrv6-ocr-android-$ABI-v${VERSION}.tar.gz"
+
+      - name: Upload Android package
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.abi }}
+          path: |
+            ${{ runner.temp }}/dist/ppocrv6-ocr-android-${{ matrix.abi }}-v${{ env.VERSION }}.tar.gz
+            ${{ runner.temp }}/dist/ppocrv6-ocr-android-${{ matrix.abi }}-v${{ env.VERSION }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release (stable)
+    needs: [meta, build-linux, build-android]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all packages
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums and release notes
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          # 汇总校验和，方便一次性校验所有资产
+          rm -f SHA256SUMS.txt
+          for f in *.tar.gz; do
+            sha=$(awk '{print $1}' "$f.sha256")
+            echo "$sha  $f" >> SHA256SUMS.txt
+          done
+          cat SHA256SUMS.txt
+          cd ..
+          NOTE="release_notes.md"
+          cat > "$NOTE" <<EOF
+          ## PP-OCRv6 离线 OCR 工具包 ${TAG}（正式版）
+
+          纯 C++17 实现（ONNX Runtime + OpenCV），仅使用 **PP-OCRv6_small_det** / **PP-OCRv6_small_rec** 两个 ONNX 权重，完整保留 **DET → 裁剪 → REC → 合并** 流程，运行期完全离线；输入一张图片，返回每项文字的**内容、四点坐标、置信度**（JSON）。
+
+          ### 发布包
+
+          | 平台 | 文件 | 内容 |
+          | --- | --- | --- |
+          EOF
+          for f in dist/*.tar.gz; do
+            base="$(basename "$f")"
+            case "$base" in
+              *linux-x86_64*) platform="Linux x86_64（glibc）" ;;
+              *android-arm64-v8a*) platform="Android arm64-v8a" ;;
+              *android-armeabi-v7a*) platform="Android armeabi-v7a" ;;
+              *) platform="其他" ;;
+            esac
+            echo "| ${platform} | \`${base}\` | CLI \`bin/ppocrv6_ocr\`、静态库 \`libppocrv6_ocr.a\`、共享库 \`libppocrv6_ocr.so\`、ONNX Runtime、模型与字典 |" >> "$NOTE"
+          done
+          cat >> "$NOTE" <<'EOF'
+
+          每个包内均包含：`bin/ppocrv6_ocr`、`lib/`（`libppocrv6_ocr.a`、`libppocrv6_ocr.so`、`libonnxruntime.so`，Android 另含 `libc++_shared.so`）、`include/ppocrv6/ocr.h`、`models/`（两个 PP-OCRv6_small ONNX 权重 + `ppocrv6_dict.txt`）、`tests/sample_zh.png`、`LICENSE`、`README.md`。
+
+          ### 校验
+
+          ```bash
+          sha256sum -c SHA256SUMS.txt
+          ```
+
+          ### 快速使用
+
+          ```bash
+          # Linux：解压后直接运行（RPATH 指向包内 lib/，无需设置 LD_LIBRARY_PATH）
+          tar xzf ppocrv6-ocr-linux-x86_64-*.tar.gz
+          ./ppocrv6-ocr-linux-x86_64-*/bin/ppocrv6_ocr --input tests/sample_zh.png --output result.json
+
+          # Android：adb push 到设备后运行
+          adb push ppocrv6-ocr-android-*-* /data/local/tmp/ppocrv6
+          adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr --input tests/sample_zh.png"
+          ```
+
+          集成到内部 C++ 工程：链接 `libppocrv6_ocr.a`（或 `libppocrv6_ocr.so`），运行时带上 `libonnxruntime.so`，模型作为外部资源放在 `models/`（路径可用参数或 `PPOCRV6_MODEL_DIR` 覆盖）。
+
+          ### 版本与构建说明
+
+          - 发布版本：`${TAG}`（由 tag 决定，正式版）；
+          - 构建环境：GitHub Actions（Ubuntu 24.04 runner），源码与模型来自本仓库该 tag；
+          - 模型来源与自行转换方法见 `models/MODEL_SOURCES.md`，本工具包不调用任何在线 OCR API。
+          EOF
+          # 展开 heredoc 中需要的变量（仅上面未被引号包住的版本行已展开）
+          sed -i "s|\${TAG}|${TAG}|g" "$NOTE"
+          echo "===== release notes ====="
+          cat "$NOTE"
+
+      - name: Create or update GitHub Release (stable, latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: PP-OCRv6 离线 OCR ${{ needs.meta.outputs.tag }}
+          body_path: release_notes.md
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+            dist/SHA256SUMS.txt
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+
+      - name: Summary
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          {
+            echo "### Release ${TAG} 已发布"
+            echo
+            echo "- 页面：https://github.com/${{ github.repository }}/releases/tag/${TAG}"
+            echo "- 资产："
+            ls -1 dist | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"

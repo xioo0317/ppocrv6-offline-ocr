@@ -20,6 +20,13 @@ NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk}"
 OPENCV_ANDROID_DIR="${OPENCV_ANDROID_DIR:-/opt/opencv-android-${ABI}}"
 ORT_ANDROID_DIR="${ORT_ANDROID_DIR:-/opt/ort-android/${ABI}}"
 
+# PPOCRV6_ANDROID_SHARED=1 builds libppocrv6_ocr.so (OpenCV linked in) into
+# build-android-<abi>-shared instead of the default static library + CLI.
+if [[ "${PPOCRV6_ANDROID_SHARED:-0}" == "1" ]]; then
+  BUILD_DIR="$ROOT/build-android-${ABI}-shared"
+  set -- -DPPOCRV6_BUILD_SHARED=ON -DPPOCRV6_BUILD_CLI=OFF -DPPOCRV6_BUILD_TESTS=OFF "$@"
+fi
+
 [[ -f "$OPENCV_ANDROID_DIR/sdk/native/jni/OpenCVConfig.cmake" ]] || {
   echo "OpenCV for Android not found in $OPENCV_ANDROID_DIR (run scripts/build_opencv_android.sh $ABI)" >&2
   exit 1

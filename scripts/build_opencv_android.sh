@@ -8,16 +8,21 @@ set -euo pipefail
 
 ABI="${1:-arm64-v8a}"
 PREFIX="${2:-/opt/opencv-android-${ABI}}"
-SRC="${3:-/opt/opencv-4.10.0}"
+CACHE_DIR="${OPENCV_SRC_CACHE:-/opt}"
+SRC="${3:-$CACHE_DIR/opencv-4.10.0}"
 NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk}"
 VERSION="4.10.0"
 
 if [[ ! -f "$SRC/CMakeLists.txt" ]]; then
-  echo ">> downloading OpenCV ${VERSION} source"
-  curl -L --fail -o "/opt/opencv-${VERSION}.tar.gz" \
-    "https://github.com/opencv/opencv/archive/refs/tags/${VERSION}.tar.gz"
-  tar xzf "/opt/opencv-${VERSION}.tar.gz" -C /opt
-  SRC="/opt/opencv-${VERSION}"
+  mkdir -p "$CACHE_DIR"
+  if [[ ! -f "$CACHE_DIR/opencv-${VERSION}.tar.gz" ]]; then
+    echo ">> downloading OpenCV ${VERSION} source"
+    curl -L --fail --retry 3 -o "$CACHE_DIR/opencv-${VERSION}.tar.gz" \
+      "https://github.com/opencv/opencv/archive/refs/tags/${VERSION}.tar.gz"
+  fi
+  echo ">> extracting OpenCV ${VERSION} source"
+  tar xzf "$CACHE_DIR/opencv-${VERSION}.tar.gz" -C "$CACHE_DIR"
+  SRC="$CACHE_DIR/opencv-${VERSION}"
 fi
 
 BUILD="$SRC/build_android_${ABI}"
