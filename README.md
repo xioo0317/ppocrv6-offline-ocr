@@ -1,0 +1,190 @@
+# PP-OCRv6 离线 OCR 工具包（C++ / ONNX Runtime + OpenCV）
+
+纯 C++17 实现的离线 OCR 工具包：使用 **PP-OCRv6_small_det** 做文字检测、**PP-OCRv6_small_rec** 做文字识别，完整保留 **DET → 裁剪 → REC → 合并** 的流程，输入一张截图直接返回每项文字的**内容、四点坐标、置信度**。
+
+- **完全离线**：运行期不访问任何在线 OCR API，不下载模型，不依赖 Python。
+- **可被 C++ 一起打包**：核心逻辑编译为静态库 `libppocrv6_ocr.a`，直接链接进内部工程；命令行只是它的薄封装。
+- **路径全可配置**：模型路径、字典路径、输入图片、输出路径都通过参数/环境变量指定。
+
+## 流程
+
+```
+输入截图 (BGR)
+   │
+   ├─ 1. DET  PP-OCRv6_det_small.onnx
+   │       resize(短边≥736，32 的倍数) → 归一化 → 推理 → 概率图
+   │       → 阈值二值化 + 2x2 膨胀 → 轮廓 → minAreaRect → 外扩(unclip)
+   │       → 映射回原图坐标 → 过滤 → 按行/列排序
+   │
+   ├─ 2. 裁剪  对每个四点框做透视变换裁剪（竖长文本自动旋转 90°）
+   │
+   ├─ 3. REC  PP-OCRv6_rec_small.onnx
+   │       按宽高比排序分批 → 缩放到高 48、右侧补零 → 推理 → CTC 贪心解码
+   │
+   └─ 4. 合并  丢弃空文本 / 置信度 < text_score 的项
+              输出 {text, score, box:[[x,y],[x,y],[x,y],[x,y]]}
+```
+
+> 没有把 DET 和 REC 拼成单个 ONNX，也没有让 REC 直接吃整张截图：REC 只接受 48px 高的单行文本条，整图输入的结果没有意义。这套两阶段流程就是 PaddleOCR / RapidOCR 的标准做法，未做替换。
+
+## 目录结构
+
+```
+CMakeLists.txt
+include/ppocrv6/ocr.h        # 对外 API（OcrEngine / OcrOptions / OcrItem）
+src/det.*                    # DBNet 前后处理 + 推理
+src/rec.*                    # 透视裁剪 + CTC 解码 + 推理
+src/ocr.cpp                  # 流程编排、阈值过滤、JSON 序列化
+src/main.cpp                 # 命令行入口
+models/                      # 两个 ONNX 权重 + ppocrv6_dict.txt + MODEL_SOURCES.md
+scripts/download_models.sh   # 下载并校验模型
+scripts/fetch_onnxruntime.sh # 下载 ONNX Runtime C++ 预编译包
+tests/sample_zh.png          # 测试截图
+tests/test_ocr.cpp           # 回归测试
+```
+
+## 依赖
+
+| 依赖 | 版本 | 说明 |
+| --- | --- | --- |
+| C++ 编译器 | 支持 C++17 | g++ 9+ / clang 10+ / MSVC 2019+ |
+| OpenCV | 4.x | 需要 `core imgproc imgcodecs` |
+| ONNX Runtime C++ | 1.17+（已验证 1.32.0） | 需要头文件 + `libonnxruntime.so` |
+
+模型文件已随仓库提供（共约 30 MB），来源、SHA-256 和自行转换步骤见 [`models/MODEL_SOURCES.md`](models/MODEL_SOURCES.md)。
+
+## 构建
+
+```bash
+# 1) 获取 ONNX Runtime C++（官方 release，二选一）
+scripts/fetch_onnxruntime.sh 1.32.0 /opt/ort
+#   或使用已有的 ORT 目录：export ONNXRUNTIME_ROOT=/path/to/ort
+
+# 2) 如需重新下载模型（可选，仓库已带）
+scripts/download_models.sh
+
+# 3) 编译
+cmake -S . -B build -DONNXRUNTIME_ROOT=/opt/ort -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure   # 回归测试，期望 ALL CHECKS PASSED
+```
+
+产物：`build/libppocrv6_ocr.a`、`build/ppocrv6_ocr`（CLI）、`build/ppocrv6_ocr_test`。
+
+## 命令行用法
+
+```bash
+./build/ppocrv6_ocr --input tests/sample_zh.png --output result.json --pretty
+```
+
+只给一张图片即可，模型路径默认取 `models/`（或环境变量 `PPOCRV6_MODEL_DIR`）：
+
+```bash
+PPOCRV6_MODEL_DIR=/opt/models ./build/ppocrv6_ocr --input screenshot.png
+```
+
+输出（节选）：
+
+```json
+{
+  "image": "tests/sample_zh.png",
+  "width": 1280,
+  "height": 760,
+  "elapse_ms": 671.9,
+  "count": 19,
+  "results": [
+    {"text": "离线OCR工具包·内部调用示例界面", "score": 0.99875, "box": [[21, 15], [334, 16], [333, 40], [21, 39]]},
+    {"text": "2026年第三季度对账结果", "score": 0.99891, "box": [[19, 76], [282, 78], [282, 106], [19, 105]]},
+    {"text": "合计金额：2,144.50元 支付方式：对公转账 流水号8820260930417", "score": 0.97561, "box": [[42, 358], [519, 358], [519, 378], [42, 378]]}
+  ]
+}
+```
+
+`box` 固定为 4 个点，顺序 **左上 → 右上 → 右下 → 左下**，坐标是原图像素。
+
+全部参数：
+
+| 参数 | 默认值 | 含义 |
+| --- | --- | --- |
+| `--input, -i` | 必填 | 输入截图（png/jpg/bmp/webp） |
+| `--output, -o` | stdout | JSON 输出路径，`-` 表示标准输出 |
+| `--det-model` | `models/PP-OCRv6_det_small.onnx` | 检测模型 |
+| `--rec-model` | `models/PP-OCRv6_rec_small.onnx` | 识别模型 |
+| `--dict` | `models/ppocrv6_dict.txt` | 字符字典 |
+| `--limit-side-len` | `736` | DET 输入短边下限（缩放后取 32 的倍数） |
+| `--det-thresh` | `0.3` | 概率图二值化阈值 |
+| `--box-thresh` | `0.5` | 文本框平均概率阈值 |
+| `--unclip-ratio` | `1.6` | 文本框外扩系数 |
+| `--text-score` | `0.5` | 低于该置信度的识别结果被丢弃 |
+| `--batch-num` | `6` | REC 批大小 |
+| `--threads` | `0`（自动） | ONNX Runtime 线程数 |
+| `--no-dilation` | 关 | 关闭 DET 掩码 2x2 膨胀 |
+| `--pretty` | 关 | 美化 JSON 缩进 |
+
+## 作为 C++ 库集成（内部打包）
+
+```cpp
+#include <opencv2/imgcodecs.hpp>
+#include <ppocrv6/ocr.h>
+
+ppocrv6::OcrOptions options;
+options.det_model_path = "/opt/app/models/PP-OCRv6_det_small.onnx";
+options.rec_model_path = "/opt/app/models/PP-OCRv6_rec_small.onnx";
+options.dict_path      = "/opt/app/models/ppocrv6_dict.txt";
+options.text_score     = 0.5;   // 其余后处理参数保持默认即可
+
+ppocrv6::OcrEngine engine(options);               // 加载一次，长期复用
+cv::Mat image = cv::imread("screenshot.png", cv::IMREAD_COLOR);
+
+for (const auto& item : engine.run(image)) {
+  // item.text   UTF-8 文本
+  // item.score  置信度 (0~1)
+  // item.box[0..3] 四点坐标，TL, TR, BR, BL
+  std::cout << item.score << " " << item.text << "\n";
+}
+std::string json = ppocrv6::OcrEngine::toJson(engine.run(image), false);
+```
+
+内部工程只需两行 CMake：
+
+```cmake
+add_subdirectory(third_party/ppocrv6-offline-ocr)   # 或把 include/ 与 libppocrv6_ocr.a 拷进去
+target_link_libraries(your_app PRIVATE ppocrv6::ocr) # 自动带上 OpenCV 与 ONNX Runtime
+```
+
+打包注意：
+
+- `libppocrv6_ocr.a` 是静态库；ONNX Runtime 官方预编译包提供的是 **共享库** `libonnxruntime.so`，需要随包一起分发（CMake 已写入 `RPATH`）。若要求单一可执行文件，请用 `--build_shared_lib OFF --parallel` 自行编译 ORT 静态库，再把 `-DONNXRUNTIME_ROOT` 指向它。
+- 模型文件不编进二进制，作为外部资源随包分发即可；路径可配置，方便热更新。
+- `OcrEngine` 加载一次模型后复用，单次 `run()` 无需重新初始化；一个实例不要跨线程并发调用，多线程请每线程一个实例。
+
+## 验证
+
+测试环境：5 核 CPU、1280×760 中文截图（`tests/sample_zh.png`，含标题、正文、表格、金额、页脚共 19 行文字）。
+
+- **功能**：`tests/test_ocr.cpp` 校验 19 项文字全部返回、首行内容、"合计金额"/"Confidential" 存在、坐标不越界、置信度在 0~1、空白图返回 0 项、JSON 含 `text/score/box`。
+- **性能**：单次 `run()` 约 **0.44 s**，CLI 端到端（含模型加载）约 **0.65 s**，与 RapidOCR 3.10.1 同配置的 0.41~0.45 s 持平。
+- **与 RapidOCR 3.10.1（同权重、同后处理参数）逐项对照**：
+  - 19/19 条文本完全一致；
+  - 坐标最大偏差 1 px；
+  - 多数置信度完全相同，个别因 1 px 裁剪差异相差 <0.01，最大 0.058（"金额(元)" 这类小字号短文本）。
+
+### 与 RapidOCR 实现的差异（有意为之）
+
+| 项 | RapidOCR | 本实现 | 说明 |
+| --- | --- | --- | --- |
+| DET 外扩 unclip | pyclipper（整数坐标取整） | 浮点精确外扩：`d = area·ratio/perimeter`，矩形四边各外扩 `d` | 数学等价，仅少了 pyclipper 低 1 位取整，框差 ≤1 px |
+| DET 框分数 | 排序后 score 未跟随重排 | score 始终与框绑定 | RapidOCR 此处 score 是错位的；本实现修正 |
+| 全局预处理 | 默认把图缩到 30~2000 px | 不做缩放 | 截图直接进 DET，DET 内部按短边 736 处理 |
+| 方向分类 cls | 可选第三模型 | 不启用 | 按要求只用 DET + REC 两个权重；倒置 180° 文本不处理 |
+
+## 已知限制
+
+- 只做 DET + REC：**倒置 180° 的文本行不会自动翻转**（需要额外的方向分类模型）。
+- 文字框按行分组阈值固定为 10 px（沿用 PaddleOCR 经验值），超大字号/超小字号下阅读顺序可能需微调。
+- 检测阶段对 `min(高, 宽) < 736` 的图会放大到短边 736，极大截图不会被缩小；超大分辨率输入会带来线性增长的内存与耗时，必要时由调用方先缩放。
+- 竖排、旋转文本依赖裁剪后的 90° 旋转与模型自身能力，未做专门的后处理。
+
+## License
+
+代码与模型文件按 Apache-2.0 分发，见 [`LICENSE`](LICENSE) 与 [`models/MODEL_SOURCES.md`](models/MODEL_SOURCES.md)。
