@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ppocrv6_offline_ocr VERSION 1.1.0 LANGUAGES CXX)
+project(ppocrv6_offline_ocr VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,7 +11,7 @@ endif()
 option(PPOCRV6_BUILD_CLI "Build the ppocrv6_ocr command line tool" ON)
 option(PPOCRV6_BUILD_TESTS "Build the CTest smoke test" ON)
 option(PPOCRV6_BUILD_SHARED "Build libppocrv6_ocr as a shared library" OFF)
-option(PPOCRV6_BUILD_MAIA "Build the single-file maia executable with embedded weights" OFF)
+option(PPOCRV6_BUILD_OCR "Build the single-file ocr executable with embedded weights" OFF)
 if(ANDROID)
   set(PPOCRV6_BUILD_TESTS OFF CACHE BOOL "CTest smoke test (not runnable on Android)" FORCE)
 endif()
@@ -128,21 +128,21 @@ if(PPOCRV6_BUILD_CLI)
 endif()
 
 # ---------------------------------------------------------------------------
-# Single-file executable: maia (static ORT + static OpenCV + embedded models)
+# Single-file executable: ocr (static ORT + static OpenCV + embedded models)
 # ---------------------------------------------------------------------------
-if(PPOCRV6_BUILD_MAIA)
+if(PPOCRV6_BUILD_OCR)
   enable_language(ASM)
   configure_file(${CMAKE_CURRENT_SOURCE_DIR}/cmake/embedded_models.S.in
                  ${CMAKE_CURRENT_BINARY_DIR}/embedded_models.S @ONLY)
-  add_executable(maia
-    src/maia_main.cpp
+  add_executable(ocr
+    src/ocr_main.cpp
     src/det.cpp
     src/rec.cpp
     src/ocr.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/embedded_models.S)
-  target_include_directories(maia PRIVATE include src ${ONNXRUNTIME_INCLUDE_DIR})
-  target_link_libraries(maia PRIVATE ${OpenCV_LIBS})
-  target_compile_options(maia PRIVATE -Wall -Wextra)
+  target_include_directories(ocr PRIVATE include src ${ONNXRUNTIME_INCLUDE_DIR})
+  target_link_libraries(ocr PRIVATE ${OpenCV_LIBS})
+  target_compile_options(ocr PRIVATE -Wall -Wextra)
   # Link ONNX Runtime statically: every object must be kept so that its
   # kernel / execution-provider registration tables survive.
   if(ORT_STATIC_ARCHIVES)
@@ -160,22 +160,22 @@ if(PPOCRV6_BUILD_MAIA)
         list(APPEND ORT_DEP_ARCHIVES "${_archive}")
       endif()
     endforeach()
-    target_link_options(maia PRIVATE
+    target_link_options(ocr PRIVATE
       "-Wl,--whole-archive" ${ORT_CORE_ARCHIVES} "-Wl,--no-whole-archive"
       "-Wl,--start-group" ${ORT_DEP_ARCHIVES} "-Wl,--end-group")
   else()
     get_filename_component(ORT_LIB_NAME "${ONNXRUNTIME_LIBRARY}" NAME)
     if(ORT_LIB_NAME MATCHES "\.a$")
-      target_link_options(maia PRIVATE
+      target_link_options(ocr PRIVATE
         "-Wl,--whole-archive" "${ONNXRUNTIME_LIBRARY}" "-Wl,--no-whole-archive")
     else()
-      target_link_libraries(maia PRIVATE onnxruntime::onnxruntime)
+      target_link_libraries(ocr PRIVATE onnxruntime::onnxruntime)
     endif()
   endif()
   if(ANDROID)
-    target_link_libraries(maia PRIVATE log dl m)
-    target_link_options(maia PRIVATE "-Wl,-z,max-page-size=16384")
-    set_target_properties(maia PROPERTIES BUILD_RPATH "")
+    target_link_libraries(ocr PRIVATE log dl m)
+    target_link_options(ocr PRIVATE "-Wl,-z,max-page-size=16384")
+    set_target_properties(ocr PROPERTIES BUILD_RPATH "")
   endif()
 endif()
 

@@ -3,24 +3,24 @@
     .section .rodata
 
     .balign 16
-    .global g_maia_det_onnx
-g_maia_det_onnx:
+    .global g_ocr_det_onnx
+g_ocr_det_onnx:
     .incbin "@CMAKE_CURRENT_SOURCE_DIR@/models/PP-OCRv6_det_small.onnx"
-    .global g_maia_det_onnx_end
-g_maia_det_onnx_end:
+    .global g_ocr_det_onnx_end
+g_ocr_det_onnx_end:
 
     .balign 16
-    .global g_maia_rec_onnx
-g_maia_rec_onnx:
+    .global g_ocr_rec_onnx
+g_ocr_rec_onnx:
     .incbin "@CMAKE_CURRENT_SOURCE_DIR@/models/PP-OCRv6_rec_small.onnx"
-    .global g_maia_rec_onnx_end
-g_maia_rec_onnx_end:
+    .global g_ocr_rec_onnx_end
+g_ocr_rec_onnx_end:
 
     .balign 16
-    .global g_maia_dict_txt
-g_maia_dict_txt:
+    .global g_ocr_dict_txt
+g_ocr_dict_txt:
     .incbin "@CMAKE_CURRENT_SOURCE_DIR@/models/ppocrv6_dict.txt"
-    .global g_maia_dict_txt_end
-g_maia_dict_txt_end:
+    .global g_ocr_dict_txt_end
+g_ocr_dict_txt_end:
 
     .section .note.GNU-stack,"",@progbits

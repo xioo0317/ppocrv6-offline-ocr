@@ -36,6 +36,7 @@ src/det.*                    # DBNet 前后处理 + 推理
 src/rec.*                    # 透视裁剪 + CTC 解码 + 推理
 src/ocr.cpp                  # 流程编排、阈值过滤、JSON 序列化
 src/main.cpp                 # 命令行入口
+src/ocr_main.cpp             # 单文件版 ocr（守护进程 + 一次性模式）
 models/                      # 两个 ONNX 权重 + ppocrv6_dict.txt + MODEL_SOURCES.md
 scripts/download_models.sh   # 下载并校验模型
 scripts/fetch_onnxruntime.sh # 下载 ONNX Runtime C++ 预编译包
@@ -190,28 +191,48 @@ adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr -
 
 说明：Android 的链接器不读 `DT_RPATH`，运行时用 `LD_LIBRARY_PATH=lib` 指定库目录；模型查找顺序为 `PPOCRV6_MODEL_DIR` → 当前目录 `models/` → 可执行文件同级 `models/` → 可执行文件上级 `models/`（对应发布包的 `bin/` + `models/` 布局）。
 
-### 单文件可执行程序 `maia`（Android arm64-v8a）
+### 单文件可执行程序 `ocr`（Android arm64-v8a）
 
 一个**不依赖任何额外文件**的可执行程序：ONNX Runtime（静态编译）、OpenCV、C++ 运行库、PP-OCRv6_small 的 DET/REC 两个 ONNX 权重和字符字典全部被链接/内嵌进同一个 ELF。运行时只需要系统自带的 `libc.so / libm.so / libdl.so / liblog.so`，不需要 `libonnxruntime.so`、`libc++_shared.so` 和 `models/` 目录。
 
-**默认行为（无参数）**：程序启动后用 `/system/bin/screencap -p` 截取当前屏幕（采集层直接截图一张），跑完整的 DET → 裁剪 → REC → 合并流程，然后把 JSON 结果写入 **`/sdcard/ocr_result.json`**；正常时不向标准输出打印任何内容（也没有 `--help` 帮助文本），失败时向 stderr 打印一行并以非 0 退出。
+**默认行为（无参数）= 守护进程**：启动后连接 Android 桥接 APK 创建的抽象命名空间 socket `@ocr_bridge`，发送 `HELLO ocr/1` 后常驻后台等待指令。**启动时不截图、不推理**；只有收到 APK 发来的 `CAPTURE` 指令时才执行 `screencap -p` 截图并运行 DET → 裁剪 → REC → 合并，把结果写回 APK（同时尽力写入 `/sdcard/ocr_result.json`）。APK 服务未启动或中途断开时每秒重连；收到 SIGINT/SIGTERM 退出。正常时不向标准输出打印任何内容（没有 `--help` 文本），诊断信息只写 stderr。
+
+其他模式：
+
+- `ocr --once [output.json]`：不连接 socket，直接截图 + 识别 + 写文件（默认 `/sdcard/ocr_result.json`）。
+- `ocr <图片路径> [output.json]`：不连接 socket，识别指定图片并写文件（默认 `/sdcard/ocr_result.json`）。
+- `ocr --socket <name>`：覆盖抽象命名空间名称（默认 `ocr_bridge`，用于测试）。
+
+**与 APK 的协议**（UTF-8 文本行，`\n` 结尾，一行一条消息）：
+
+| 方向 | 消息 | 说明 |
+| --- | --- | --- |
+| ocr 端 → APK | `HELLO ocr/1` | 连接建立后的握手，APK 据此标记“OCR 就绪” |
+| APK → ocr 端 | `PING` | 心跳探测 |
+| ocr 端 → APK | `PONG` | 心跳响应 |
+| APK → ocr 端 | `CAPTURE` | 截图并识别；结果同时尽力写入 `/sdcard/ocr_result.json` |
+| APK → ocr 端 | `CAPTURE <图片路径>` | 识别指定图片（调试/测试用，不截图） |
+| ocr 端 → APK | `OK <单行 JSON>` | 识别成功，JSON 字段与文件格式一致（`image/width/height/elapse_ms/count/results`） |
+| ocr 端 → APK | `ERR <单行错误信息>` | 识别失败、图片无法打开、未知指令等 |
+
+APK 侧实现、`ocr` 可执行文件的打包（作为 APK asset 内嵌释放）与 root 端启动说明见配套仓库
+[`ppocrv6-ocr-bridge`](https://github.com/xioo0317/ppocrv6-ocr-bridge)。
 
 ```bash
-adb push maia /data/local/tmp/maia
-adb shell chmod +x /data/local/tmp/maia
-adb shell /data/local/tmp/maia
-adb shell cat /sdcard/ocr_result.json
+# root 端启动守护进程（APK 先启动桥接服务）
+adb push ocr /data/local/tmp/ocr
+adb shell chmod 755 /data/local/tmp/ocr
+adb shell su -c 'nohup /data/local/tmp/ocr >/dev/null 2>&1 &'
+# 之后在 APK 中点击“截图并识别”，由 APK 发送 CAPTURE 指令触发截图与推理
 ```
-
-为便于调试，也支持两个可选的位置参数（不打印帮助）：`maia [截图路径] [输出路径]`，例如 `maia /sdcard/shot.png /sdcard/out.json`。
 
 构建步骤（一次性）：
 
 ```bash
 scripts/build_opencv_android.sh arm64-v8a                 # OpenCV 静态库（已有可跳过）
 scripts/build_ort_android_static.sh 1.32.0                # 从源码编译 ORT 静态库并收集 103 个 .a
-scripts/build_maia_android.sh arm64-v8a                   # 交叉编译并链接成单个 maia
-# 产物：build-maia-android-arm64-v8a/maia（已 strip，约 58 MB，16 KB 页对齐）
+scripts/build_ocr_android.sh arm64-v8a                    # 交叉编译并链接成单个 ocr
+# 产物：build-ocr-android-arm64-v8a/ocr（已 strip，约 58 MB，16 KB 页对齐）
 ```
 
 输出 JSON 示例（字段与 CLI 一致）：
@@ -226,7 +247,7 @@ scripts/build_maia_android.sh arm64-v8a                   # 交叉编译并链�
 }
 ```
 
-说明：后续若通过 root 绘制 ImGui 调试，可直接复用 `src/maia_main.cpp` 里的截图/推理/写文件流程，本次未加 ImGui 相关代码。全部静态链接后单文件体积约 58 MB（模型 30 MB 内嵌其中）；静态 ORT 需要保留 contrib 算子（`FusedConv` 的 `GetFusedActivationAttr` 被 fp16 卷积内核引用）。
+说明：全部静态链接后单文件体积约 58 MB（模型 30 MB 内嵌其中）；静态 ORT 需要保留 contrib 算子（`FusedConv` 的 `GetFusedActivationAttr` 被 fp16 卷积内核引用）。`src/ocr_main.cpp` 中的截图/推理/写文件流程可直接复用；本轮不涉及 ImGui。
 
 ## CI 与自动发布（正式版）
 
@@ -280,7 +301,7 @@ CI 会缓存 OpenCV 源码包与静态构建结果（key 含脚本哈希与 ABI�
 
 - **功能**：`tests/test_ocr.cpp` 校验 19 项文字全部返回、首行内容、"合计金额"/"Confidential" 存在、坐标不越界、置信度在 0~1、空白图返回 0 项、JSON 含 `text/score/box`。
 - **性能**：单次 `run()` 约 **0.44 s**，CLI 端到端（含模型加载）约 **0.65 s**，与 RapidOCR 3.10.1 同配置的 0.41~0.45 s 持平。
-- **单文件版 `maia`（Android arm64-v8a）**：在 qemu-user（bionic linker64 + Android 7.0 系统库）下运行 `maia tests/sample_zh.png /tmp/out.json`，19 项文字与桌面版参考输出**完全一致**，分数差 0、坐标差 0；ELF 仅 NEEDED `liblog/libdl/libm/libc`，16 KB 对齐，无任何额外 .so 或模型文件。
+- **单文件版 `ocr`（Android arm64-v8a）**：在 qemu-user（bionic linker64 + Android 7.0 系统库）下运行文件模式 `ocr tests/sample_zh.png /tmp/out.json`，19 项文字与桌面版参考输出**完全一致**，分数差 0、坐标差 0；ELF 仅 NEEDED `liblog/libdl/libm/libc`，16 KB 对齐，无任何额外 .so 或模型文件。守护进程模式在 qemu 下验证了 `HELLO ocr/1` → `PING/PONG` → `CAPTURE <图片>` 返回 `OK <单行 JSON>`、未知指令/图片不存在返回 `ERR`、对端断开后自动重连、空闲时收到 SIGTERM 退出。
 - **与 RapidOCR 3.10.1（同权重、同后处理参数）逐项对照**：
   - 19/19 条文本完全一致；
   - 坐标最大偏差 1 px；

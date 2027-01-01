@@ -11,4 +11,4 @@ release/
 build-android-*/
 build-linux*/
 .cache/
-build-maia-*/
+build-ocr-*/

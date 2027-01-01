@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build `maia`: a single self-contained arm64-v8a executable with ONNX Runtime,
+# Build `ocr`: a single self-contained arm64-v8a executable with ONNX Runtime,
 # OpenCV, libc++, both PP-OCRv6 weights and the dictionary all linked/embedded.
 #
 # Requirements:
@@ -10,7 +10,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ABI="${1:-arm64-v8a}"
-BUILD_DIR="${2:-$ROOT/build-maia-android-${ABI}}"
+BUILD_DIR="${2:-$ROOT/build-ocr-android-${ABI}}"
 NDK="${ANDROID_NDK_ROOT:-/opt/android-ndk}"
 OPENCV_ANDROID_DIR="${OPENCV_ANDROID_DIR:-/opt/opencv-android-${ABI}}"
 ORT_ANDROID_DIR="${ORT_ANDROID_DIR:-/opt/ort-static-android-${ABI}}"
@@ -37,11 +37,11 @@ cmake -S "$ROOT" -B "$BUILD_DIR" -G Ninja \
   -DPPOCRV6_BUILD_CLI=OFF \
   -DPPOCRV6_BUILD_TESTS=OFF \
   -DPPOCRV6_BUILD_SHARED=OFF \
-  -DPPOCRV6_BUILD_MAIA=ON \
+  -DPPOCRV6_BUILD_OCR=ON \
   -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
-cmake --build "$BUILD_DIR" --target maia -j"${JOBS:-4}"
+cmake --build "$BUILD_DIR" --target ocr -j"${JOBS:-4}"
 
 STRIP="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-[[ -x "$STRIP" ]] && "$STRIP" --strip-unneeded "$BUILD_DIR/maia"
-ls -lh "$BUILD_DIR/maia"
-file "$BUILD_DIR/maia" || true
+[[ -x "$STRIP" ]] && "$STRIP" --strip-unneeded "$BUILD_DIR/ocr"
+ls -lh "$BUILD_DIR/ocr"
+file "$BUILD_DIR/ocr" || true

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build a static ONNX Runtime (CPU only) for Android arm64-v8a, so it can be
-# linked into the single-file `maia` executable (no libonnxruntime.so needed).
+# linked into the single-file `ocr` executable (no libonnxruntime.so needed).
 #
 # On Android a static ORT build produces a set of component archives
 # (libonnxruntime_session.a, libonnxruntime_providers.a, ...) plus third-party
