@@ -202,13 +202,13 @@ adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr -
 - `ocr --once [output.json]`：不连接 socket，直接截图 + 识别 + 写文件（默认 `/sdcard/ocr_result.json`）。
 - `ocr <图片路径> [output.json]`：不连接 socket，识别指定图片并写文件（默认 `/sdcard/ocr_result.json`）。
 - `ocr --socket <name>`：覆盖抽象命名空间名称（默认 `ocr_bridge`，用于测试）。
-- `ocr --no-autostart`：连接不上 APK 时不尝试用 `am` 拉起桥接入口（默认会自动拉起）。
+- `ocr --no-autostart`：连接不上 APK 时不尝试用 `am` 拉起桥接服务（默认会自动拉起）。
 
 **APK 被系统杀掉后的自动拉起**：守护进程连不上 `@ocr_bridge` 时，默认最多每 5 秒执行一次
-`/system/bin/am start -n io.github.xioo0317.ocr.bridge/.SocketEntryActivity --user 0`（`am` 由 root 端 fork/exec，输出丢弃，`ANDROID_ROOT/ANDROID_DATA` 自动补齐）。该入口是 APK 的
-无界面透明 Activity，启动前台 socket 服务后立即 `finish()`；拉起成功后守护进程的重连循环会自动接上。
-若设备 ROM 禁止后台启动 Activity，可把应用加入“后台弹出界面/自启动”白名单或手动打开一次应用；
-使用 `--no-autostart` 可完全关闭该行为。
+```
+/system/bin/am start-foreground-service -a com.ocr.bridge.action.START -n com.ocr.bridge/.BridgeService --user 0
+```
+（`am` 由 root 端 fork/exec，输出丢弃，`ANDROID_ROOT/ANDROID_DATA` 自动补齐；Android 7 没有该子命令时回退 `am startservice` 同参数）。APK 的 `BridgeService` 是 `exported` 的**无界面前台服务**，只负责承载监听 socket，不启动任何 Activity、也不绑定主界面，因此不会把应用界面拉到前台。服务重新监听后守护进程的重连循环会自动接上。若系统限制后台启动服务，可手动打开一次应用，或使用 `--no-autostart` 完全关闭该行为。
 
 **与 APK 的协议**（UTF-8 文本行，`\n` 结尾，一行一条消息）：
 
@@ -222,8 +222,8 @@ adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr -
 | ocr 端 → APK | `OK <单行 JSON>` | 识别成功，JSON 字段与文件格式一致（`image/width/height/elapse_ms/count/results`） |
 | ocr 端 → APK | `ERR <单行错误信息>` | 识别失败、图片无法打开、未知指令等 |
 
-APK 侧实现、`ocr` 可执行文件的打包（作为 APK asset 内嵌释放）与 root 端启动说明见配套仓库
-[`ppocrv6-ocr-bridge`](https://github.com/xioo0317/ppocrv6-ocr-bridge)。
+APK 侧实现与 root 端启动说明见配套仓库
+[`ppocrv6-ocr-bridge`](https://github.com/xioo0317/ppocrv6-ocr-bridge)（APK 不内嵌 `ocr`，`ocr` 单独推送运行）。
 
 ```bash
 # root 端启动守护进程（APK 先启动桥接服务）
@@ -280,6 +280,7 @@ git push origin v1.2.3
 - 发布完成后见 https://github.com/xioo0317/ppocrv6-offline-ocr/releases ，资产包含：
   `ppocrv6-ocr-linux-x86_64-vX.Y.Z.tar.gz`、`ppocrv6-ocr-android-arm64-v8a-vX.Y.Z.tar.gz`、
   `ppocrv6-ocr-android-armeabi-v7a-vX.Y.Z.tar.gz`，以及各自的 `.sha256` 和汇总的 `SHA256SUMS.txt`；
+  单文件 `ocr`（`ocr-android-arm64-v8a-vX.Y.Z`）由 `scripts/build_ocr_android.sh arm64-v8a` 另行构建后随 Release 上传；
 - 也可在 Actions → Release → Run workflow 中填写已有的 tag 手动重跑/重发（会更新同一 Release 的资产）；
 - 所有构建产物均经过测试后才发布：Linux 包解压到临时目录、切换工作目录且不设置 `LD_LIBRARY_PATH` 直接运行 CLI，校验 19 项输出；Android 包检查 `DT_NEEDED` 与 `0x4000` 页对齐。
 

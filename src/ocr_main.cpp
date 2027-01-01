@@ -16,8 +16,9 @@
 //   ocr --socket <name>
 //       Override the abstract-namespace name (default: ocr_bridge).
 //   ocr --no-autostart
-//       Do not try to revive the APK service via `am start` when the socket
-//       is unreachable (by default it is attempted at most every 5 seconds).
+//       Do not try to revive the APK service via `am start-foreground-service`
+//       when the socket is unreachable (by default it is attempted at most
+//       every 5 seconds).
 //
 // Bridge protocol (UTF-8, one line per message, '\n' terminated):
 //   client -> APK : HELLO ocr/1
@@ -32,10 +33,13 @@
 // keeps waiting; SIGINT/SIGTERM terminate it.
 //
 // When the socket cannot be reached, the daemon runs
-//   /system/bin/am start -n io.github.xioo0317.ocr.bridge/.SocketEntryActivity --user 0
-// (at most once every 5 seconds) so the APK's foreground service is brought
-// back after its process was killed; afterwards the normal connect retry loop
-// picks the socket up. Disable with --no-autostart.
+//   /system/bin/am start-foreground-service \
+//       -a com.ocr.bridge.action.START -n com.ocr.bridge/.BridgeService --user 0
+// (falling back to `am startservice` on Android 7) at most once every 5
+// seconds. That starts the APK's exported, headless foreground service
+// directly, without launching any Activity or bringing the UI forward.
+// Afterwards the normal connect retry loop picks the socket up. Disable with
+// --no-autostart.
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -77,8 +81,8 @@ namespace {
 constexpr const char* kDefaultSocketName = "ocr_bridge";
 constexpr const char* kHelloLine = "HELLO ocr/1";
 constexpr const char* kDefaultOutput = "/sdcard/ocr_result.json";
-constexpr const char* kBridgeEntryComponent =
-    "io.github.xioo0317.ocr.bridge/.SocketEntryActivity";
+constexpr const char* kBridgeServiceComponent = "com.ocr.bridge/.BridgeService";
+constexpr const char* kBridgeStartAction = "com.ocr.bridge.action.START";
 constexpr std::size_t kMaxCommandLine = 16 * 1024;
 
 volatile sig_atomic_t g_stop = 0;
@@ -365,11 +369,10 @@ OcrOutcome runCaptureOrFile(OcrRunner* runner, const std::string& image_path) {
   return runner->run(bytes, label);
 }
 
-// Asks Android's activity manager to bring up the APK's headless entry
-// activity, which starts the foreground socket service and finishes at once.
-// Only possible on Android (where /system/bin/am exists); returns false if am
-// is missing or fails. The daemon still retries connect() afterwards.
-bool launchBridgeActivity() {
+// Runs `am <args...>` in a child process with stdio redirected to /dev/null.
+// Only possible on Android (where /system/bin/am exists); returns true when
+// the command exits with status 0.
+bool runAm(const char* const* argv) {
   if (::access("/system/bin/am", X_OK) != 0) return false;
   const pid_t pid = ::fork();
   if (pid < 0) return false;
@@ -383,8 +386,7 @@ bool launchBridgeActivity() {
     }
     ::setenv("ANDROID_ROOT", "/system", 1);
     ::setenv("ANDROID_DATA", "/data", 1);
-    ::execl("/system/bin/am", "am", "start", "-n", kBridgeEntryComponent, "--user", "0",
-            static_cast<char*>(nullptr));
+    ::execv("/system/bin/am", const_cast<char* const*>(argv));
     ::_exit(127);
   }
   int status = 0;
@@ -393,6 +395,22 @@ bool launchBridgeActivity() {
     if (g_stop) break;
   }
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// Starts the APK's exported headless foreground service directly through the
+// activity manager. No Activity is launched, so the UI is not brought forward
+// and no transparent-activity trampoline is needed. On Android 8+ the
+// foreground-service flavour is required for background starts; Android 7
+// only has `am startservice`, so it is used as a fallback.
+bool launchBridgeService() {
+  const char* foreground[] = {
+      "am", "start-foreground-service", "-a", kBridgeStartAction, "-n",
+      kBridgeServiceComponent, "--user", "0", nullptr};
+  if (runAm(foreground)) return true;
+  const char* background[] = {
+      "am", "startservice", "-a", kBridgeStartAction, "-n",
+      kBridgeServiceComponent, "--user", "0", nullptr};
+  return runAm(background);
 }
 
 int runDaemon(const std::string& socket_name, bool auto_start) {
@@ -416,7 +434,7 @@ int runDaemon(const std::string& socket_name, bool auto_start) {
         if (!launch_attempted || since_last >= 5000) {
           launch_attempted = true;
           last_launch = now;
-          if (launchBridgeActivity()) {
+          if (launchBridgeService()) {
             sleepMs(400);  // give the APK a moment to create the socket
             continue;
           }
