@@ -15,6 +15,9 @@
 //       One-shot capture mode (no socket): screencap -> OCR -> write JSON.
 //   ocr --socket <name>
 //       Override the abstract-namespace name (default: ocr_bridge).
+//   ocr --no-autostart
+//       Do not try to revive the APK service via `am start` when the socket
+//       is unreachable (by default it is attempted at most every 5 seconds).
 //
 // Bridge protocol (UTF-8, one line per message, '\n' terminated):
 //   client -> APK : HELLO ocr/1
@@ -27,10 +30,18 @@
 // The JSON result is also written (pretty-printed) to /sdcard/ocr_result.json
 // on a best-effort basis. If the socket closes, the daemon reconnects and
 // keeps waiting; SIGINT/SIGTERM terminate it.
+//
+// When the socket cannot be reached, the daemon runs
+//   /system/bin/am start -n io.github.xioo0317.ocr.bridge/.SocketEntryActivity --user 0
+// (at most once every 5 seconds) so the APK's foreground service is brought
+// back after its process was killed; afterwards the normal connect retry loop
+// picks the socket up. Disable with --no-autostart.
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -66,6 +77,8 @@ namespace {
 constexpr const char* kDefaultSocketName = "ocr_bridge";
 constexpr const char* kHelloLine = "HELLO ocr/1";
 constexpr const char* kDefaultOutput = "/sdcard/ocr_result.json";
+constexpr const char* kBridgeEntryComponent =
+    "io.github.xioo0317.ocr.bridge/.SocketEntryActivity";
 constexpr std::size_t kMaxCommandLine = 16 * 1024;
 
 volatile sig_atomic_t g_stop = 0;
@@ -352,10 +365,42 @@ OcrOutcome runCaptureOrFile(OcrRunner* runner, const std::string& image_path) {
   return runner->run(bytes, label);
 }
 
-int runDaemon(const std::string& socket_name) {
+// Asks Android's activity manager to bring up the APK's headless entry
+// activity, which starts the foreground socket service and finishes at once.
+// Only possible on Android (where /system/bin/am exists); returns false if am
+// is missing or fails. The daemon still retries connect() afterwards.
+bool launchBridgeActivity() {
+  if (::access("/system/bin/am", X_OK) != 0) return false;
+  const pid_t pid = ::fork();
+  if (pid < 0) return false;
+  if (pid == 0) {
+    const int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      ::dup2(devnull, STDIN_FILENO);
+      ::dup2(devnull, STDOUT_FILENO);
+      ::dup2(devnull, STDERR_FILENO);
+      if (devnull > STDERR_FILENO) ::close(devnull);
+    }
+    ::setenv("ANDROID_ROOT", "/system", 1);
+    ::setenv("ANDROID_DATA", "/data", 1);
+    ::execl("/system/bin/am", "am", "start", "-n", kBridgeEntryComponent, "--user", "0",
+            static_cast<char*>(nullptr));
+    ::_exit(127);
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) return false;
+    if (g_stop) break;
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+int runDaemon(const std::string& socket_name, bool auto_start) {
   installSignalHandlers();
   OcrRunner runner;
   bool waiting_reported = false;
+  bool launch_attempted = false;
+  std::chrono::steady_clock::time_point last_launch;
 
   while (!g_stop) {
     const int fd = connectBridge(socket_name);
@@ -364,11 +409,25 @@ int runDaemon(const std::string& socket_name) {
         std::fprintf(stderr, "ocr: waiting for APK bridge @%s\n", socket_name.c_str());
         waiting_reported = true;
       }
+      if (auto_start) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto since_last =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - last_launch).count();
+        if (!launch_attempted || since_last >= 5000) {
+          launch_attempted = true;
+          last_launch = now;
+          if (launchBridgeActivity()) {
+            sleepMs(400);  // give the APK a moment to create the socket
+            continue;
+          }
+        }
+      }
       sleepMs(1000);
       continue;
     }
 
     waiting_reported = false;
+    launch_attempted = false;
     if (!sendLine(fd, kHelloLine)) {
       ::close(fd);
       sleepMs(500);
@@ -443,6 +502,7 @@ int runFile(OcrRunner* runner, const std::string& input_path,
 int main(int argc, char** argv) {
   std::string socket_name = kDefaultSocketName;
   bool once = false;
+  bool auto_start = true;
   std::vector<std::string> positional;
 
   for (int i = 1; i < argc; ++i) {
@@ -453,6 +513,8 @@ int main(int argc, char** argv) {
       if (i + 1 < argc && argv[i + 1] != nullptr && argv[i + 1][0] != '\0') {
         socket_name = argv[++i];
       }
+    } else if (arg == "--no-autostart") {
+      auto_start = false;
     } else if (arg.empty() || arg[0] == '-') {
       continue;  // no help/usage output
     } else {
@@ -471,5 +533,5 @@ int main(int argc, char** argv) {
         positional.size() > 1 ? positional[1] : kDefaultOutput;
     return runFile(&runner, positional[0], output_path);
   }
-  return runDaemon(socket_name);
+  return runDaemon(socket_name, auto_start);
 }

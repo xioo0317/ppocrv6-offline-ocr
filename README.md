@@ -202,6 +202,13 @@ adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr -
 - `ocr --once [output.json]`：不连接 socket，直接截图 + 识别 + 写文件（默认 `/sdcard/ocr_result.json`）。
 - `ocr <图片路径> [output.json]`：不连接 socket，识别指定图片并写文件（默认 `/sdcard/ocr_result.json`）。
 - `ocr --socket <name>`：覆盖抽象命名空间名称（默认 `ocr_bridge`，用于测试）。
+- `ocr --no-autostart`：连接不上 APK 时不尝试用 `am` 拉起桥接入口（默认会自动拉起）。
+
+**APK 被系统杀掉后的自动拉起**：守护进程连不上 `@ocr_bridge` 时，默认最多每 5 秒执行一次
+`/system/bin/am start -n io.github.xioo0317.ocr.bridge/.SocketEntryActivity --user 0`（`am` 由 root 端 fork/exec，输出丢弃，`ANDROID_ROOT/ANDROID_DATA` 自动补齐）。该入口是 APK 的
+无界面透明 Activity，启动前台 socket 服务后立即 `finish()`；拉起成功后守护进程的重连循环会自动接上。
+若设备 ROM 禁止后台启动 Activity，可把应用加入“后台弹出界面/自启动”白名单或手动打开一次应用；
+使用 `--no-autostart` 可完全关闭该行为。
 
 **与 APK 的协议**（UTF-8 文本行，`\n` 结尾，一行一条消息）：
 
