@@ -157,6 +157,16 @@ Detector::Detector(const std::string& model_path, const OcrOptions& options)
   output_names_[0] = output_name_.c_str();
 }
 
+Detector::Detector(const unsigned char* model_data, std::size_t model_size,
+                   const OcrOptions& options)
+    : options_(options),
+      env_(ORT_LOGGING_LEVEL_WARNING, "ppocrv6_det"),
+      session_(env_, model_data, model_size, makeSessionOptions(options.intra_op_threads)) {
+  readTensorNames(session_, input_name_, output_name_);
+  input_names_[0] = input_name_.c_str();
+  output_names_[0] = output_name_.c_str();
+}
+
 std::vector<DetBox> Detector::detect(const cv::Mat& bgr_image) {
   cv::Mat img = bgr_image;
   const int src_h = img.rows;

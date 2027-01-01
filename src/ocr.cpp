@@ -56,12 +56,24 @@ struct OcrEngine::Impl {
 };
 
 OcrEngine::OcrEngine(const OcrOptions& options) : impl_(std::make_unique<Impl>()) {
-  ensureFileExists(options.det_model_path, "detection model");
-  ensureFileExists(options.rec_model_path, "recognition model");
-  ensureFileExists(options.dict_path, "character dictionary");
   impl_->options = options;
-  impl_->detector = std::make_unique<Detector>(options.det_model_path, options);
-  impl_->recognizer = std::make_unique<Recognizer>(options.rec_model_path, options.dict_path, options);
+  if (options.det_model_data != nullptr) {
+    impl_->detector =
+        std::make_unique<Detector>(options.det_model_data, options.det_model_size, options);
+  } else {
+    ensureFileExists(options.det_model_path, "detection model");
+    impl_->detector = std::make_unique<Detector>(options.det_model_path, options);
+  }
+  if (options.rec_model_data != nullptr && options.dict_data != nullptr) {
+    impl_->recognizer = std::make_unique<Recognizer>(
+        options.rec_model_data, options.rec_model_size, options.dict_data, options.dict_size,
+        options);
+  } else {
+    ensureFileExists(options.rec_model_path, "recognition model");
+    ensureFileExists(options.dict_path, "character dictionary");
+    impl_->recognizer =
+        std::make_unique<Recognizer>(options.rec_model_path, options.dict_path, options);
+  }
 }
 
 OcrEngine::~OcrEngine() = default;

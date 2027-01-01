@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,7 @@ namespace ppocrv6 {
 class Detector {
  public:
   Detector(const std::string& model_path, const OcrOptions& options);
+  Detector(const unsigned char* model_data, std::size_t model_size, const OcrOptions& options);
 
   /// Detects text regions. Returns quads in original image pixels, sorted in
   /// reading order (line by line, left to right).

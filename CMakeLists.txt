@@ -11,6 +11,7 @@ endif()
 option(PPOCRV6_BUILD_CLI "Build the ppocrv6_ocr command line tool" ON)
 option(PPOCRV6_BUILD_TESTS "Build the CTest smoke test" ON)
 option(PPOCRV6_BUILD_SHARED "Build libppocrv6_ocr as a shared library" OFF)
+option(PPOCRV6_BUILD_MAIA "Build the single-file maia executable with embedded weights" OFF)
 if(ANDROID)
   set(PPOCRV6_BUILD_TESTS OFF CACHE BOOL "CTest smoke test (not runnable on Android)" FORCE)
 endif()
@@ -43,19 +44,40 @@ find_library(ONNXRUNTIME_LIBRARY onnxruntime
   HINTS ${ONNXRUNTIME_ROOT} /usr/local /usr
   PATH_SUFFIXES lib lib64
   NO_CMAKE_FIND_ROOT_PATH)
-if(NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY)
+# A static ONNX Runtime build on Android produces a set of component archives
+# (libonnxruntime_session.a, libonnxruntime_providers.a, ...) instead of a
+# single libonnxruntime.a. Allow pointing at that directory explicitly.
+set(ORT_STATIC_ARCHIVES "")
+if(NOT ONNXRUNTIME_LIBRARY AND ONNXRUNTIME_INCLUDE_DIR)
+  file(GLOB _ort_archives "${ONNXRUNTIME_ROOT}/lib/*.a")
+  if(_ort_archives)
+    set(ORT_STATIC_ARCHIVES ${_ort_archives})
+  endif()
+endif()
+if(NOT ONNXRUNTIME_INCLUDE_DIR OR (NOT ONNXRUNTIME_LIBRARY AND NOT ORT_STATIC_ARCHIVES))
   message(FATAL_ERROR
     "ONNX Runtime C++ was not found. Download the official archive and pass "
     "-DONNXRUNTIME_ROOT=<extracted dir> (or set env ONNXRUNTIME_ROOT). "
     "See scripts/fetch_onnxruntime.sh.")
 endif()
 message(STATUS "ONNX Runtime include: ${ONNXRUNTIME_INCLUDE_DIR}")
-message(STATUS "ONNX Runtime library: ${ONNXRUNTIME_LIBRARY}")
+if(ORT_STATIC_ARCHIVES)
+  list(LENGTH ORT_STATIC_ARCHIVES _ort_archive_count)
+  message(STATUS "ONNX Runtime static archives: ${_ort_archive_count} files in ${ONNXRUNTIME_ROOT}/lib")
+else()
+  message(STATUS "ONNX Runtime library: ${ONNXRUNTIME_LIBRARY}")
+endif()
 
-add_library(onnxruntime::onnxruntime UNKNOWN IMPORTED)
-set_target_properties(onnxruntime::onnxruntime PROPERTIES
-  IMPORTED_LOCATION "${ONNXRUNTIME_LIBRARY}"
-  INTERFACE_INCLUDE_DIRECTORIES "${ONNXRUNTIME_INCLUDE_DIR}")
+if(ORT_STATIC_ARCHIVES)
+  add_library(onnxruntime::onnxruntime INTERFACE IMPORTED)
+  set_target_properties(onnxruntime::onnxruntime PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${ONNXRUNTIME_INCLUDE_DIR}")
+else()
+  add_library(onnxruntime::onnxruntime UNKNOWN IMPORTED)
+  set_target_properties(onnxruntime::onnxruntime PROPERTIES
+    IMPORTED_LOCATION "${ONNXRUNTIME_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${ONNXRUNTIME_INCLUDE_DIR}")
+endif()
 
 # ---------------------------------------------------------------------------
 # Core library: DET -> crop -> REC -> merge, fully offline.
@@ -103,6 +125,58 @@ if(PPOCRV6_BUILD_CLI)
   set_target_properties(ppocrv6_ocr_cli PROPERTIES OUTPUT_NAME ppocrv6_ocr)
   target_link_libraries(ppocrv6_ocr_cli PRIVATE ppocrv6_ocr)
   set_target_properties(ppocrv6_ocr_cli PROPERTIES BUILD_RPATH "${PPOCRV6_BUILD_RPATH}")
+endif()
+
+# ---------------------------------------------------------------------------
+# Single-file executable: maia (static ORT + static OpenCV + embedded models)
+# ---------------------------------------------------------------------------
+if(PPOCRV6_BUILD_MAIA)
+  enable_language(ASM)
+  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/cmake/embedded_models.S.in
+                 ${CMAKE_CURRENT_BINARY_DIR}/embedded_models.S @ONLY)
+  add_executable(maia
+    src/maia_main.cpp
+    src/det.cpp
+    src/rec.cpp
+    src/ocr.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/embedded_models.S)
+  target_include_directories(maia PRIVATE include src ${ONNXRUNTIME_INCLUDE_DIR})
+  target_link_libraries(maia PRIVATE ${OpenCV_LIBS})
+  target_compile_options(maia PRIVATE -Wall -Wextra)
+  # Link ONNX Runtime statically: every object must be kept so that its
+  # kernel / execution-provider registration tables survive.
+  if(ORT_STATIC_ARCHIVES)
+    # ONNX Runtime component archives keep kernel registrations in static
+    # initializers, so they are linked with --whole-archive. Third-party
+    # archives (onnx, protobuf, abseil, ...) are resolved on demand inside a
+    # link group to avoid pulling duplicate generated objects.
+    set(ORT_CORE_ARCHIVES "")
+    set(ORT_DEP_ARCHIVES "")
+    foreach(_archive ${ORT_STATIC_ARCHIVES})
+      get_filename_component(_name "${_archive}" NAME)
+      if(_name MATCHES "^libonnxruntime_" OR _name STREQUAL "libmodel_package.a")
+        list(APPEND ORT_CORE_ARCHIVES "${_archive}")
+      else()
+        list(APPEND ORT_DEP_ARCHIVES "${_archive}")
+      endif()
+    endforeach()
+    target_link_options(maia PRIVATE
+      "-Wl,--whole-archive" ${ORT_CORE_ARCHIVES} "-Wl,--no-whole-archive"
+      "-Wl,--start-group" ${ORT_DEP_ARCHIVES} "-Wl,--end-group")
+  else()
+    get_filename_component(ORT_LIB_NAME "${ONNXRUNTIME_LIBRARY}" NAME)
+    if(ORT_LIB_NAME MATCHES "\.a$")
+      target_link_options(maia PRIVATE
+        "-Wl,--whole-archive" "${ONNXRUNTIME_LIBRARY}" "-Wl,--no-whole-archive")
+    else()
+      target_link_libraries(maia PRIVATE onnxruntime::onnxruntime)
+    endif()
+  endif()
+  if(ANDROID)
+    target_link_libraries(maia PRIVATE log dl m)
+    target_link_options(maia PRIVATE "-Wl,-z,max-page-size=16384")
+    set_target_properties(maia PROPERTIES BUILD_RPATH "")
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 
@@ -13,20 +14,36 @@
 namespace ppocrv6 {
 namespace {
 
+std::vector<std::string> parseCharacters(const char* data, size_t size) {
+  std::vector<std::string> chars;
+  chars.emplace_back("blank");  // CTC blank token at index 0
+  std::string line;
+  for (size_t i = 0; i < size; ++i) {
+    const char c = data[i];
+    if (c == '\n') {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      chars.push_back(line);
+      line.clear();
+    } else {
+      line.push_back(c);
+    }
+  }
+  if (!line.empty()) {
+    if (line.back() == '\r') line.pop_back();
+    chars.push_back(line);
+  }
+  chars.emplace_back(" ");  // trailing space token (use_space_char = true)
+  return chars;
+}
+
 std::vector<std::string> loadCharacters(const std::string& dict_path) {
   std::ifstream file(dict_path, std::ios::binary);
   if (!file) {
     throw std::runtime_error("cannot open character dictionary: " + dict_path);
   }
-  std::vector<std::string> chars;
-  chars.emplace_back("blank");  // CTC blank token at index 0
-  std::string line;
-  while (std::getline(file, line)) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    chars.push_back(line);
-  }
-  chars.emplace_back(" ");  // trailing space token (use_space_char = true)
-  return chars;
+  const std::string data((std::istreambuf_iterator<char>(file)),
+                         std::istreambuf_iterator<char>());
+  return parseCharacters(data.data(), data.size());
 }
 
 }  // namespace
@@ -37,6 +54,17 @@ Recognizer::Recognizer(const std::string& model_path, const std::string& dict_pa
       characters_(loadCharacters(dict_path)),
       env_(ORT_LOGGING_LEVEL_WARNING, "ppocrv6_rec"),
       session_(env_, model_path.c_str(), makeSessionOptions(options.intra_op_threads)) {
+  readTensorNames(session_, input_name_, output_name_);
+  input_names_[0] = input_name_.c_str();
+  output_names_[0] = output_name_.c_str();
+}
+
+Recognizer::Recognizer(const unsigned char* model_data, std::size_t model_size,
+                       const char* dict_data, std::size_t dict_size, const OcrOptions& options)
+    : options_(options),
+      characters_(parseCharacters(dict_data, dict_size)),
+      env_(ORT_LOGGING_LEVEL_WARNING, "ppocrv6_rec"),
+      session_(env_, model_data, model_size, makeSessionOptions(options.intra_op_threads)) {
   readTensorNames(session_, input_name_, output_name_);
   input_names_[0] = input_name_.c_str();
   output_names_[0] = output_name_.c_str();

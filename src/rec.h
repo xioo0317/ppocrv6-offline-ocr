@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,6 +19,8 @@ class Recognizer {
  public:
   Recognizer(const std::string& model_path, const std::string& dict_path,
              const OcrOptions& options);
+  Recognizer(const unsigned char* model_data, std::size_t model_size,
+             const char* dict_data, std::size_t dict_size, const OcrOptions& options);
 
   /// Recognizes a batch of cropped text line images (BGR).
   std::vector<RecResult> recognize(const std::vector<cv::Mat>& crops);

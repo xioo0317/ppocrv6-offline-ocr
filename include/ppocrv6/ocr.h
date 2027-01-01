@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,6 +27,15 @@ struct OcrOptions {
   std::string det_model_path = "models/PP-OCRv6_det_small.onnx";
   std::string rec_model_path = "models/PP-OCRv6_rec_small.onnx";
   std::string dict_path = "models/ppocrv6_dict.txt";
+
+  // Optional in-memory resources (used by single-file builds with embedded
+  // models). When non-null they take precedence over the matching paths.
+  const unsigned char* det_model_data = nullptr;
+  std::size_t det_model_size = 0;
+  const unsigned char* rec_model_data = nullptr;
+  std::size_t rec_model_size = 0;
+  const char* dict_data = nullptr;
+  std::size_t dict_size = 0;
 
   // DET pre/post processing (same defaults as PaddleOCR / RapidOCR for PP-OCRv6).
   int det_limit_side_len = 736;  // limit_type = "min"

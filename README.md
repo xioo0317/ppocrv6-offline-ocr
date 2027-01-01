@@ -190,6 +190,44 @@ adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr -
 
 说明：Android 的链接器不读 `DT_RPATH`，运行时用 `LD_LIBRARY_PATH=lib` 指定库目录；模型查找顺序为 `PPOCRV6_MODEL_DIR` → 当前目录 `models/` → 可执行文件同级 `models/` → 可执行文件上级 `models/`（对应发布包的 `bin/` + `models/` 布局）。
 
+### 单文件可执行程序 `maia`（Android arm64-v8a）
+
+一个**不依赖任何额外文件**的可执行程序：ONNX Runtime（静态编译）、OpenCV、C++ 运行库、PP-OCRv6_small 的 DET/REC 两个 ONNX 权重和字符字典全部被链接/内嵌进同一个 ELF。运行时只需要系统自带的 `libc.so / libm.so / libdl.so / liblog.so`，不需要 `libonnxruntime.so`、`libc++_shared.so` 和 `models/` 目录。
+
+**默认行为（无参数）**：程序启动后用 `/system/bin/screencap -p` 截取当前屏幕（采集层直接截图一张），跑完整的 DET → 裁剪 → REC → 合并流程，然后把 JSON 结果写入 **`/sdcard/ocr_result.json`**；正常时不向标准输出打印任何内容（也没有 `--help` 帮助文本），失败时向 stderr 打印一行并以非 0 退出。
+
+```bash
+adb push maia /data/local/tmp/maia
+adb shell chmod +x /data/local/tmp/maia
+adb shell /data/local/tmp/maia
+adb shell cat /sdcard/ocr_result.json
+```
+
+为便于调试，也支持两个可选的位置参数（不打印帮助）：`maia [截图路径] [输出路径]`，例如 `maia /sdcard/shot.png /sdcard/out.json`。
+
+构建步骤（一次性）：
+
+```bash
+scripts/build_opencv_android.sh arm64-v8a                 # OpenCV 静态库（已有可跳过）
+scripts/build_ort_android_static.sh 1.32.0                # 从源码编译 ORT 静态库并收集 103 个 .a
+scripts/build_maia_android.sh arm64-v8a                   # 交叉编译并链接成单个 maia
+# 产物：build-maia-android-arm64-v8a/maia（已 strip，约 58 MB，16 KB 页对齐）
+```
+
+输出 JSON 示例（字段与 CLI 一致）：
+
+```json
+{
+  "image": "screencap",
+  "width": 1280, "height": 760, "elapse_ms": 431.2, "count": 19,
+  "results": [
+    {"text": "离线OCR工具包·内部调用示例界面", "score": 0.99875, "box": [[21,15],[334,16],[333,40],[21,39]]}
+  ]
+}
+```
+
+说明：后续若通过 root 绘制 ImGui 调试，可直接复用 `src/maia_main.cpp` 里的截图/推理/写文件流程，本次未加 ImGui 相关代码。全部静态链接后单文件体积约 58 MB（模型 30 MB 内嵌其中）；静态 ORT 需要保留 contrib 算子（`FusedConv` 的 `GetFusedActivationAttr` 被 fp16 卷积内核引用）。
+
 ## CI 与自动发布（正式版）
 
 仓库内置两条 GitHub Actions 工作流，全部使用官方 runner，不依赖任何私有密钥：
@@ -242,6 +280,7 @@ CI 会缓存 OpenCV 源码包与静态构建结果（key 含脚本哈希与 ABI�
 
 - **功能**：`tests/test_ocr.cpp` 校验 19 项文字全部返回、首行内容、"合计金额"/"Confidential" 存在、坐标不越界、置信度在 0~1、空白图返回 0 项、JSON 含 `text/score/box`。
 - **性能**：单次 `run()` 约 **0.44 s**，CLI 端到端（含模型加载）约 **0.65 s**，与 RapidOCR 3.10.1 同配置的 0.41~0.45 s 持平。
+- **单文件版 `maia`（Android arm64-v8a）**：在 qemu-user（bionic linker64 + Android 7.0 系统库）下运行 `maia tests/sample_zh.png /tmp/out.json`，19 项文字与桌面版参考输出**完全一致**，分数差 0、坐标差 0；ELF 仅 NEEDED `liblog/libdl/libm/libc`，16 KB 对齐，无任何额外 .so 或模型文件。
 - **与 RapidOCR 3.10.1（同权重、同后处理参数）逐项对照**：
   - 19/19 条文本完全一致；
   - 坐标最大偏差 1 px；
