@@ -3,30 +3,13 @@
 // Everything (ONNX Runtime, OpenCV, the two ONNX weights and the dictionary)
 // is linked into this single executable; no external files are required.
 //
-// Modes (no help text is printed):
-//   ocr
-//       Daemon mode. Connects to the Android APK's abstract-namespace socket
-//       "@ocr_bridge" and stays resident waiting for commands. It does NOT
-//       take a screenshot or run OCR until the APK sends CAPTURE.
-//   ocr <image.png> [output.json]
-//       One-shot file mode (no socket): OCR the given image and write JSON to
-//       output.json (default /sdcard/ocr_result.json).
-//   ocr --once [output.json]
-//       One-shot capture mode (no socket): screencap -> OCR -> write JSON.
-//   ocr --socket <name>
-//       Override the abstract-namespace name (default: ocr_bridge).
-//   ocr --no-autostart
-//       Do not try to revive the APK service via `am start-foreground-service`
-//       when the socket is unreachable (by default it is attempted at most
-//       every 5 seconds).
-//   ocr --rules <rules.json> [--source-image <image.png>]
-//       Rule-driven auto-click loop (no socket): screencap -> OCR -> match
-//       rules -> tap the center of the matched text box through
-//       `sh -c "input tap <x> <y>"` (configurable via settings.tap_command),
-//       repeating with settings.interval_ms / rule.wait_ms until
-//       settings.max_tap successful taps (0 = unlimited) or SIGINT/SIGTERM.
-//       --source-image OCRs a fixed image instead of capturing the screen
-//       (useful for testing rules on the host).
+// The program takes NO command-line arguments. It always runs as a daemon:
+// connects to the Android APK's abstract-namespace socket "@ocr_bridge" and
+// stays resident waiting for commands. It does NOT take a screenshot or run
+// OCR until the APK sends CAPTURE. Further features (such as rule-driven
+// auto-click, whose module lives in auto_click.cpp) are intended to be
+// invoked through the abstract-namespace protocol as well; they are not
+// wired up yet.
 //
 // Bridge protocol (UTF-8, one line per message, '\n' terminated):
 //   client -> APK : HELLO ocr/1
@@ -46,8 +29,7 @@
 // (falling back to `am startservice` on Android 7) at most once every 5
 // seconds. That starts the APK's exported, headless foreground service
 // directly, without launching any Activity or bringing the UI forward.
-// Afterwards the normal connect retry loop picks the socket up. Disable with
-// --no-autostart.
+// Afterwards the normal connect retry loop picks the socket up.
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -74,7 +56,6 @@
 #include <opencv2/imgcodecs.hpp>
 
 #include "ppocrv6/ocr.h"
-#include "auto_click.h"
 
 extern "C" {
 extern const unsigned char g_ocr_det_onnx[];
@@ -501,187 +482,10 @@ int runDaemon(const std::string& socket_name, bool auto_start) {
   return 0;
 }
 
-std::vector<autoclick::Item> toRuleItems(const std::vector<ppocrv6::OcrItem>& items) {
-  std::vector<autoclick::Item> converted;
-  converted.reserve(items.size());
-  for (const ppocrv6::OcrItem& item : items) {
-    autoclick::Item out;
-    out.text = item.text;
-    out.score = item.score;
-    for (std::size_t i = 0; i < 4; ++i) {
-      out.box[i].x = item.box[i].x;
-      out.box[i].y = item.box[i].y;
-    }
-    converted.push_back(std::move(out));
-  }
-  return converted;
-}
-
-// Applies a rule file in a standalone loop: screencap -> OCR -> match ->
-// tap the center of the matched box via the configured shell command. The
-// rules file is the only input, so the APK does not need to change.
-int runAutoClick(const std::string& rules_path, const std::string& source_image) {
-  installSignalHandlers();
-  autoclick::RuleSet rules;
-  std::string error;
-  if (!rules.loadFile(rules_path, &error)) {
-    std::fprintf(stderr, "ocr: %s\n", error.c_str());
-    return 1;
-  }
-  const autoclick::Settings& settings = rules.settings();
-  std::fprintf(stderr,
-               "ocr: auto-click rules=%s count=%zu interval_ms=%d max_tap=%d tap_command=\"%s\"\n",
-               rules_path.c_str(), rules.rules().size(), settings.interval_ms, settings.max_tap,
-               settings.tap_command.c_str());
-  if (!source_image.empty()) {
-    std::fprintf(stderr, "ocr: auto-click source image=%s\n", source_image.c_str());
-  }
-
-  OcrRunner runner;
-  int taps = 0;
-  int scans = 0;
-  int scan_failures = 0;
-  int tap_failures = 0;
-  const int retry_ms = settings.interval_ms > 0 ? settings.interval_ms : 500;
-
-  while (!g_stop) {
-    if (settings.max_tap > 0 && taps >= settings.max_tap) break;
-
-    OcrOutcome outcome;
-    try {
-      outcome = runCaptureOrFile(&runner, source_image);
-    } catch (const std::exception& e) {
-      std::fprintf(stderr, "ocr: capture/ocr failed: %s\n", e.what());
-      if (++scan_failures >= 5) {
-        std::fprintf(stderr, "ocr: giving up after %d consecutive capture/ocr failures\n",
-                     scan_failures);
-        return 1;
-      }
-      sleepMs(retry_ms);
-      continue;
-    }
-    scan_failures = 0;
-    ++scans;
-
-    try {
-      writeTextFile(kDefaultOutput, buildResultJson(outcome, true));
-    } catch (const std::exception& e) {
-      std::fprintf(stderr, "ocr: warning: %s\n", e.what());
-    }
-
-    autoclick::Click click;
-    if (!rules.match(toRuleItems(outcome.items), &click)) {
-      sleepMs(settings.interval_ms);
-      continue;
-    }
-
-    const std::string command = rules.buildTapCommand(click.x, click.y);
-    std::string tap_error;
-    if (autoclick::runShellCommand(command, &tap_error) != 0) {
-      std::fprintf(stderr, "ocr: tap failed rule=\"%s\" text=\"%s\" center=(%d,%d) cmd=\"%s\": %s\n",
-                   click.rule_name.c_str(), click.text.c_str(), click.x, click.y,
-                   command.c_str(), tap_error.c_str());
-      if (++tap_failures >= 5) {
-        std::fprintf(stderr, "ocr: giving up after %d consecutive tap failures\n", tap_failures);
-        return 1;
-      }
-      sleepMs(settings.interval_ms);
-      continue;
-    }
-    tap_failures = 0;
-    ++taps;
-    if (settings.max_tap > 0) {
-      std::fprintf(stderr,
-                   "ocr: tap %d/%d rule=\"%s\" text=\"%s\" score=%.3f center=(%d,%d) cmd=\"%s\"\n",
-                   taps, settings.max_tap, click.rule_name.c_str(), click.text.c_str(),
-                   click.score, click.x, click.y, command.c_str());
-    } else {
-      std::fprintf(stderr,
-                   "ocr: tap %d rule=\"%s\" text=\"%s\" score=%.3f center=(%d,%d) cmd=\"%s\"\n",
-                   taps, click.rule_name.c_str(), click.text.c_str(), click.score, click.x,
-                   click.y, command.c_str());
-    }
-    sleepMs(click.wait_ms);
-  }
-  std::fprintf(stderr, "ocr: auto-click stopped, taps=%d scans=%d\n", taps, scans);
-  return 0;
-}
-
-int runOnce(OcrRunner* runner, const std::string& output_path) {
-  try {
-    const OcrOutcome outcome = runCaptureOrFile(runner, std::string());
-    writeTextFile(output_path, buildResultJson(outcome, true));
-    return 0;
-  } catch (const std::exception& error) {
-    std::fprintf(stderr, "ocr: %s\n", error.what());
-    return 1;
-  }
-}
-
-int runFile(OcrRunner* runner, const std::string& input_path,
-            const std::string& output_path) {
-  try {
-    const OcrOutcome outcome = runCaptureOrFile(runner, input_path);
-    writeTextFile(output_path, buildResultJson(outcome, true));
-    return 0;
-  } catch (const std::exception& error) {
-    std::fprintf(stderr, "ocr: %s\n", error.what());
-    return 1;
-  }
-}
-
 }  // namespace
 
-int main(int argc, char** argv) {
-  std::string socket_name = kDefaultSocketName;
-  bool once = false;
-  bool auto_start = true;
-  std::string rules_path;
-  std::string source_image;
-  std::vector<std::string> positional;
-
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = (argv[i] != nullptr) ? argv[i] : "";
-    if (arg == "--once") {
-      once = true;
-    } else if (arg == "--socket") {
-      if (i + 1 < argc && argv[i + 1] != nullptr && argv[i + 1][0] != '\0') {
-        socket_name = argv[++i];
-      }
-    } else if (arg == "--no-autostart") {
-      auto_start = false;
-    } else if (arg == "--rules") {
-      if (i + 1 >= argc || argv[i + 1] == nullptr || argv[i + 1][0] == '\0') {
-        std::fprintf(stderr, "ocr: --rules requires a path\n");
-        return 2;
-      }
-      rules_path = argv[++i];
-    } else if (arg == "--source-image") {
-      if (i + 1 >= argc || argv[i + 1] == nullptr || argv[i + 1][0] == '\0') {
-        std::fprintf(stderr, "ocr: --source-image requires a path\n");
-        return 2;
-      }
-      source_image = argv[++i];
-    } else if (arg.empty() || arg[0] == '-') {
-      continue;  // no help/usage output
-    } else {
-      positional.push_back(arg);
-    }
-  }
-
-  if (!rules_path.empty()) {
-    return runAutoClick(rules_path, source_image);
-  }
-  if (once) {
-    OcrRunner runner;
-    const std::string output_path = positional.empty() ? kDefaultOutput : positional[0];
-    return runOnce(&runner, output_path);
-  }
-  if (!positional.empty()) {
-    OcrRunner runner;
-    const std::string output_path =
-        positional.size() > 1 ? positional[1] : kDefaultOutput;
-    return runFile(&runner, positional[0], output_path);
-  }
-  return runDaemon(socket_name, auto_start);
+int main() {
+  // No command-line arguments: everything runs through the abstract-namespace
+  // bridge protocol.
+  return runDaemon(kDefaultSocketName, true);
 }

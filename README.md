@@ -36,9 +36,9 @@ src/det.*                    # DBNet 前后处理 + 推理
 src/rec.*                    # 透视裁剪 + CTC 解码 + 推理
 src/ocr.cpp                  # 流程编排、阈值过滤、JSON 序列化
 src/main.cpp                 # 命令行入口
-src/ocr_main.cpp             # 单文件版 ocr（守护进程 + 一次性模式 + 规则自动点击模式）
+src/ocr_main.cpp             # 单文件版 ocr（仅守护进程模式，无命令行参数）
 src/auto_click.h             # 自动点击规则接口（规则结构、匹配、shell 点击命令）
-src/auto_click.cpp           # 轻量 JSON 解析、规则匹配、识别框中心点、sh -c 模拟点击
+src/auto_click.cpp           # 轻量 JSON 解析、规则匹配、识别框中心点、sh -c 模拟点击（预留，待接 socket）
 models/                      # 两个 ONNX 权重 + ppocrv6_dict.txt + MODEL_SOURCES.md
 scripts/download_models.sh   # 下载并校验模型
 scripts/fetch_onnxruntime.sh # 下载 ONNX Runtime C++ 预编译包
@@ -200,69 +200,13 @@ adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr -
 
 **默认行为（无参数）= 守护进程**：启动后连接 Android 桥接 APK 创建的抽象命名空间 socket `@ocr_bridge`，发送 `HELLO ocr/1` 后常驻后台等待指令。**启动时不截图、不推理**；只有收到 APK 发来的 `CAPTURE` 指令时才执行 `screencap -p` 截图并运行 DET → 裁剪 → REC → 合并，把结果写回 APK（同时尽力写入 `/sdcard/ocr_result.json`）。APK 服务未启动或中途断开时每秒重连；收到 SIGINT/SIGTERM 退出。正常时不向标准输出打印任何内容（没有 `--help` 文本），诊断信息只写 stderr。
 
-其他模式：
-
-- `ocr --once [output.json]`：不连接 socket，直接截图 + 识别 + 写文件（默认 `/sdcard/ocr_result.json`）。
-- `ocr <图片路径> [output.json]`：不连接 socket，识别指定图片并写文件（默认 `/sdcard/ocr_result.json`）。
-- `ocr --socket <name>`：覆盖抽象命名空间名称（默认 `ocr_bridge`，用于测试）。
-- `ocr --no-autostart`：连接不上 APK 时不尝试用 `am` 拉起桥接服务（默认会自动拉起）。
-- `ocr --rules <rules.json> [--source-image <图片>]`：不连接 APK，按规则 JSON 自动循环截图→识别→匹配→点击（见下节）。
-
-### 规则自动点击（`--rules`，v1.4.0 新增）
-
-只改 OCR 主程序即可使用，APK 无需改动：把一个规则 JSON 文件放到设备上，以 `--rules` 启动 `ocr`。
-每轮执行 `screencap`（或 `--source-image` 指定的图片）→ OCR → 按规则匹配 → 命中后取识别框四个角点的中心（宽高中心，四舍五入）→ 通过 `sh -c` 执行点击命令（默认 `input tap <x> <y>`）。
-
-```json
-{
-  "settings": {
-    "interval_ms": 500,
-    "max_tap": 10
-  },
-  "rules": [
-    {
-      "name": "点功能特权",
-      "text": "功能特权",
-      "match": "exact",
-      "min_score": 0.9,
-      "wait_ms": 800
-    }
-  ]
-}
-```
-
-| 字段 | 默认值 | 说明 |
-| --- | --- | --- |
-| `settings.interval_ms` | `500` | 未命中任何规则时，两次截图之间的等待毫秒数 |
-| `settings.max_tap` | `10` | 成功点击次数上限，达到后退出（退出码 0）；`0` 表示不限制 |
-| `settings.tap_command` | `"input tap {x} {y}"` | 点击命令模板，`{x}`/`{y}` 替换为中心点坐标，经 `sh -c` 执行；可换成自己的脚本，如 `"sh /data/local/tmp/click.sh {x} {y}"` |
-| `rules[].name` | `""` | 规则名，仅用于日志 |
-| `rules[].text` | 必填 | 要匹配的文本（非空） |
-| `rules[].match` | `"exact"` | 匹配方式：`exact` 完全相等、`contains` 包含、`prefix` 前缀、`regex` ECMAScript 正则（`regex_search`） |
-| `rules[].min_score` | `0.0` | 识别置信度下限（0~1），低于该值的文本项不参与匹配 |
-| `rules[].wait_ms` | 同 `interval_ms` | 点击成功后，下一次截图前的等待毫秒数 |
-
-匹配规则：
-
-- 按 `rules` 的书写顺序逐条尝试，**第一条有命中的规则**生效；同一条规则命中的多个文本项中取置信度最高的一项（分数相同取靠前者）。
-- 命中后本轮只点击一次；点击成功后计数加一，等待该规则的 `wait_ms` 再进入下一轮；未命中则等待 `settings.interval_ms`。
-- 每轮识别结果仍会尽力写入 `/sdcard/ocr_result.json`（与守护模式格式相同）；点击、失败、启停信息写入 stderr。
-- 连续 5 次截图/推理失败，或点击命令连续 5 次执行失败时退出，退出码 1；收到 SIGINT/SIGTERM 正常退出（退出码 0）。
-- `--source-image <图片>` 用固定图片代替 `screencap` 反复识别，便于在 host/qemu 上验证规则与匹配逻辑。
-
-```bash
-adb push ocr /data/local/tmp/ocr
-adb push ocr_rules.json /data/local/tmp/ocr_rules.json
-adb shell su -c 'chmod 755 /data/local/tmp/ocr'
-adb shell su -c 'nohup /data/local/tmp/ocr --rules /data/local/tmp/ocr_rules.json >/data/local/tmp/ocr_autoclick.log 2>&1 &'
-# 日志示例：ocr: tap 1/10 rule="点功能特权" text="功能特权" score=0.991 center=(640,360) cmd="input tap 640 360"
-```
+**无任何命令行参数（v1.5.0 起）**：`--once`、文件模式、`--socket`、`--no-autostart`、`--rules` 等参数入口已全部删除，`main()` 固定以默认配置进入守护进程。后续新功能统一通过抽象命名空间 `@ocr_bridge` 的指令下发（暂未实现）。`src/auto_click.*` 规则模块代码保留在仓库中（含单元测试），等待后续通过 socket 指令接入。
 
 **APK 被系统杀掉后的自动拉起**：守护进程连不上 `@ocr_bridge` 时，默认最多每 5 秒执行一次
 ```
 /system/bin/am start-foreground-service -a com.ocr.bridge.action.START -n com.ocr.bridge/.BridgeService --user 0
 ```
-（`am` 由 root 端 fork/exec，输出丢弃，`ANDROID_ROOT/ANDROID_DATA` 自动补齐；Android 7 没有该子命令时回退 `am startservice` 同参数）。APK 的 `BridgeService` 是 `exported` 的**无界面前台服务**，只负责承载监听 socket，不启动任何 Activity、也不绑定主界面，因此不会把应用界面拉到前台。服务重新监听后守护进程的重连循环会自动接上。若系统限制后台启动服务，可手动打开一次应用，或使用 `--no-autostart` 完全关闭该行为。
+（`am` 由 root 端 fork/exec，输出丢弃，`ANDROID_ROOT/ANDROID_DATA` 自动补齐；Android 7 没有该子命令时回退 `am startservice` 同参数）。APK 的 `BridgeService` 是 `exported` 的**无界面前台服务**，只负责承载监听 socket，不启动任何 Activity、也不绑定主界面，因此不会把应用界面拉到前台。服务重新监听后守护进程的重连循环会自动接上。若系统限制后台启动服务，可手动打开一次应用。
 
 **与 APK 的协议**（UTF-8 文本行，`\n` 结尾，一行一条消息）：
 
@@ -364,7 +308,7 @@ CI 会缓存 OpenCV 源码包与静态构建结果（key 含脚本哈希与 ABI�
 - **功能**：`tests/test_ocr.cpp` 校验 19 项文字全部返回、首行内容、"合计金额"/"Confidential" 存在、坐标不越界、置信度在 0~1、空白图返回 0 项、JSON 含 `text/score/box`。
 - **性能**：单次 `run()` 约 **0.44 s**，CLI 端到端（含模型加载）约 **0.65 s**，与 RapidOCR 3.10.1 同配置的 0.41~0.45 s 持平。
 - **单文件版 `ocr`（Android arm64-v8a）**：在 qemu-user（bionic linker64 + Android 7.0 系统库）下运行文件模式 `ocr tests/sample_zh.png /tmp/out.json`，19 项文字与桌面版参考输出**完全一致**，分数差 0、坐标差 0；ELF 仅 NEEDED `liblog/libdl/libm/libc`，16 KB 对齐，无任何额外 .so 或模型文件。守护进程模式在 qemu 下验证了 `HELLO ocr/1` → `PING/PONG` → `CAPTURE <图片>` 返回 `OK <单行 JSON>`、未知指令/图片不存在返回 `ERR`、对端断开后自动重连、空闲时收到 SIGTERM 退出。
-- **规则自动点击（v1.4.0）**：host 单元测试 `test_auto_click.cpp` 覆盖规则 JSON 解析（含中文文本）、`exact/contains/prefix/regex`、`min_score` 阈值、规则顺序与最高分优先、四点中心计算（含倾斜框）、`{x}/{y}` 替换、非法配置拒绝与 `sh -c` 执行及退出码；qemu 下用 360×120 测试图（文本“2026”，置信度 1.000）以 `--source-image` 运行 `--rules`，命中“2026”并按中心点 `(217,56)` 执行 `sh -c` 点击命令、`max_tap=1` 后退出码 0。
+- **自动点击规则模块**：host 单元测试 `test_auto_click.cpp` 覆盖规则 JSON 解析（含中文文本）、`exact/contains/prefix/regex`、`min_score` 阈值、规则顺序与最高分优先、四点中心计算（含倾斜框）、`{x}/{y}` 替换、非法配置拒绝与 `sh -c` 执行及退出码（模块保留，当前无命令行入口）。
 - **与 RapidOCR 3.10.1（同权重、同后处理参数）逐项对照**：
   - 19/19 条文本完全一致；
   - 坐标最大偏差 1 px；
