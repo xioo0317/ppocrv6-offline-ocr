@@ -6,10 +6,7 @@
 // The program takes NO command-line arguments. It always runs as a daemon:
 // connects to the Android APK's abstract-namespace socket "@ocr_bridge" and
 // stays resident waiting for commands. It does NOT take a screenshot or run
-// OCR until the APK sends CAPTURE. Further features (such as rule-driven
-// auto-click, whose module lives in auto_click.cpp) are intended to be
-// invoked through the abstract-namespace protocol as well; they are not
-// wired up yet.
+// OCR until the APK sends CAPTURE or AUTOCLICK.
 //
 // Bridge protocol (UTF-8, one line per message, '\n' terminated):
 //   client -> APK : HELLO ocr/1
@@ -17,11 +14,23 @@
 //   client -> APK : PONG
 //   APK -> client : CAPTURE
 //   APK -> client : CAPTURE <image-path>      (OCR an image instead of screencap)
+//   APK -> client : AUTOCLICK [rules-path]    (start rule-driven auto click)
+//   APK -> client : AUTOCLICK STOP            (stop the auto-click loop)
 //   client -> APK : OK <compact single-line JSON>
 //   client -> APK : ERR <single-line message>
-// The JSON result is also written (pretty-printed) to /sdcard/ocr_result.json
-// on a best-effort basis. If the socket closes, the daemon reconnects and
-// keeps waiting; SIGINT/SIGTERM terminate it.
+//   client -> APK : EVENT <compact single-line JSON>  (async auto-click updates)
+//
+// The rules file lives in the APK's private directory and is read by this
+// root-side program:
+//   /data/user/0/com.ocr.bridge/files/rules.json
+// (falling back to /data/data/com.ocr.bridge/files/rules.json). It is reloaded
+// on every AUTOCLICK start, so edits saved by the APK take effect immediately.
+// An explicit path may optionally follow AUTOCLICK (used by tests).
+//
+// The CAPTURE JSON result is also written (pretty-printed) to
+// /sdcard/ocr_result.json on a best-effort basis. If the socket closes, the
+// daemon stops any running auto-click loop, reconnects and keeps waiting;
+// SIGINT/SIGTERM terminate it.
 //
 // When the socket cannot be reached, the daemon runs
 //   /system/bin/am start-foreground-service \
@@ -38,23 +47,29 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 
+#include "auto_click.h"
 #include "ppocrv6/ocr.h"
 
 extern "C" {
@@ -73,6 +88,8 @@ constexpr const char* kHelloLine = "HELLO ocr/1";
 constexpr const char* kDefaultOutput = "/sdcard/ocr_result.json";
 constexpr const char* kBridgeServiceComponent = "com.ocr.bridge/.BridgeService";
 constexpr const char* kBridgeStartAction = "com.ocr.bridge.action.START";
+constexpr const char* kRulesFilePrivate = "/data/user/0/com.ocr.bridge/files/rules.json";
+constexpr const char* kRulesFileLegacy = "/data/data/com.ocr.bridge/files/rules.json";
 constexpr std::size_t kMaxCommandLine = 16 * 1024;
 
 volatile sig_atomic_t g_stop = 0;
@@ -346,7 +363,12 @@ bool sendLine(int fd, const std::string& line) {
   return writeAll(fd, line.data(), line.size()) && writeAll(fd, "\n", 1);
 }
 
+// Serializes capture + OCR between the CAPTURE command handler and the
+// auto-click worker thread (both may run at the same time).
+std::mutex g_capture_mutex;
+
 OcrOutcome runCaptureOrFile(OcrRunner* runner, const std::string& image_path) {
+  std::lock_guard<std::mutex> capture_lock(g_capture_mutex);
   std::vector<unsigned char> bytes;
   std::string label;
   if (image_path.empty()) {
@@ -358,6 +380,258 @@ OcrOutcome runCaptureOrFile(OcrRunner* runner, const std::string& image_path) {
   }
   return runner->run(bytes, label);
 }
+
+std::vector<autoclick::Item> toRuleItems(const std::vector<ppocrv6::OcrItem>& items) {
+  std::vector<autoclick::Item> converted;
+  converted.reserve(items.size());
+  for (const ppocrv6::OcrItem& item : items) {
+    autoclick::Item out;
+    out.text = item.text;
+    out.score = item.score;
+    for (std::size_t i = 0; i < 4; ++i) {
+      out.box[i].x = item.box[i].x;
+      out.box[i].y = item.box[i].y;
+    }
+    converted.push_back(std::move(out));
+  }
+  return converted;
+}
+
+// Runs the rule-driven auto-click loop on a worker thread so that PING,
+// CAPTURE and AUTOCLICK STOP remain responsive while it is active. Every
+// state change is pushed to the APK as an "EVENT <json>" line.
+class AutoClickManager {
+ public:
+  using EventSender = std::function<bool(const std::string&)>;
+
+  AutoClickManager(OcrRunner* runner, std::string default_path)
+      : runner_(runner), default_path_(std::move(default_path)) {}
+
+  ~AutoClickManager() { stop(); }
+
+  void setSender(EventSender sender) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sender_ = std::move(sender);
+  }
+
+  void clearSender() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sender_ = nullptr;
+  }
+
+  bool running() const { return running_.load(); }
+  int taps() const { return taps_.load(); }
+  int scans() const { return scans_.load(); }
+
+  bool start(const std::string& requested_path, std::string* info_json, std::string* error) {
+    if (running_.load()) {
+      if (error != nullptr) *error = "auto-click already running";
+      return false;
+    }
+    // Reap a worker that finished on its own (max_tap reached / error).
+    if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) {
+      thread_.join();
+    }
+
+    const std::string path = requested_path.empty() ? resolveDefaultPath() : requested_path;
+    if (path.empty()) {
+      if (error != nullptr) *error = std::string("rules file not found: ") + default_path_;
+      return false;
+    }
+    std::shared_ptr<autoclick::RuleSet> rules(new autoclick::RuleSet());
+    std::string load_error;
+    if (!rules->loadFile(path, &load_error)) {
+      if (error != nullptr) *error = load_error;
+      return false;
+    }
+    std::size_t enabled_rules = 0;
+    for (const autoclick::Rule& rule : rules->rules()) {
+      if (rule.enabled) ++enabled_rules;
+    }
+    if (enabled_rules == 0) {
+      if (error != nullptr) *error = "no enabled rules in " + path;
+      return false;
+    }
+    const autoclick::Settings settings = rules->settings();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      rules_ = rules;
+      path_ = path;
+      taps_.store(0);
+      scans_.store(0);
+      stop_requested_ = false;
+      running_.store(true);
+    }
+    if (info_json != nullptr) {
+      std::ostringstream out;
+      out << "{\"state\":\"running\",\"rules\":" << rules->rules().size()
+          << ",\"enabled_rules\":" << enabled_rules
+          << ",\"interval_ms\":" << settings.interval_ms
+          << ",\"max_tap\":" << settings.max_tap
+          << ",\"tap_command\":\"" << jsonEscape(settings.tap_command)
+          << "\",\"path\":\"" << jsonEscape(path) << "\"}";
+      *info_json = out.str();
+    }
+    thread_ = std::thread(&AutoClickManager::workerLoop, this);
+    sendEvent(makeEventJson("running", 0, 0, settings.max_tap, "", "", -1.0, -1, -1, "", path));
+    return true;
+  }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      stop_requested_ = true;
+      cv_.notify_all();
+    }
+    if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) {
+      thread_.join();
+    }
+  }
+
+ private:
+  static std::string makeEventJson(const std::string& state, int taps, int scans, int max_tap,
+                                   const std::string& rule, const std::string& text,
+                                   double score, int x, int y, const std::string& message,
+                                   const std::string& path) {
+    std::ostringstream out;
+    out.precision(3);
+    out << std::fixed;
+    out << "EVENT {\"event\":\"autoclick\",\"state\":\"" << jsonEscape(state)
+        << "\",\"taps\":" << taps << ",\"scans\":" << scans << ",\"max_tap\":" << max_tap;
+    if (!rule.empty()) out << ",\"rule\":\"" << jsonEscape(rule) << "\"";
+    if (!text.empty()) out << ",\"text\":\"" << jsonEscape(text) << "\"";
+    if (score >= 0.0) out << ",\"score\":" << score;
+    if (x >= 0 && y >= 0) out << ",\"x\":" << x << ",\"y\":" << y;
+    if (!message.empty()) out << ",\"message\":\"" << jsonEscape(message) << "\"";
+    if (!path.empty()) out << ",\"path\":\"" << jsonEscape(path) << "\"";
+    out << "}";
+    return out.str();
+  }
+
+  std::string resolveDefaultPath() const {
+    if (::access(default_path_.c_str(), R_OK) == 0) return default_path_;
+    if (::access(kRulesFileLegacy, R_OK) == 0) return kRulesFileLegacy;
+    return std::string();
+  }
+
+  bool stopRequested() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stop_requested_;
+  }
+
+  bool shouldStop() { return g_stop != 0 || stopRequested(); }
+
+  // Waits up to `ms`; wakes immediately on stop. Returns false when stopping.
+  bool waitMs(int ms) {
+    if (ms <= 0) return !shouldStop();
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait_for(lock, std::chrono::milliseconds(ms),
+                 [this] { return stop_requested_ || g_stop != 0; });
+    return !stop_requested_ && g_stop == 0;
+  }
+
+  void sendEvent(const std::string& line) {
+    EventSender sender;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      sender = sender_;
+    }
+    if (sender) sender(line);
+  }
+
+  void workerLoop() {
+    std::shared_ptr<autoclick::RuleSet> rules;
+    std::string path;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      rules = rules_;
+      path = path_;
+    }
+    const autoclick::Settings settings = rules->settings();
+    const int retry_ms = settings.interval_ms > 0 ? settings.interval_ms : 500;
+    int scan_failures = 0;
+    int tap_failures = 0;
+    std::string final_state = "stopped";
+    std::string final_message;
+
+    while (!shouldStop()) {
+      if (settings.max_tap > 0 && taps_.load() >= settings.max_tap) {
+        final_message = "max_tap reached";
+        break;
+      }
+
+      OcrOutcome outcome;
+      try {
+        outcome = runCaptureOrFile(runner_, std::string());
+      } catch (const std::exception& error) {
+        if (++scan_failures >= 5) {
+          final_state = "error";
+          final_message = std::string("capture/ocr failed: ") + error.what();
+          break;
+        }
+        sendEvent(makeEventJson("scan_error", taps_.load(), scans_.load(), settings.max_tap,
+                                "", "", -1.0, -1, -1, error.what(), ""));
+        if (!waitMs(retry_ms)) break;
+        continue;
+      }
+      scan_failures = 0;
+      const int scans = scans_.fetch_add(1) + 1;
+
+      autoclick::Click click;
+      if (!rules->match(toRuleItems(outcome.items), &click)) {
+        sendEvent(makeEventJson("scan", taps_.load(), scans, settings.max_tap, "", "", -1.0,
+                                -1, -1, "", ""));
+        if (!waitMs(settings.interval_ms)) break;
+        continue;
+      }
+
+      const std::string command = rules->buildTapCommand(click.x, click.y);
+      std::string tap_error;
+      if (autoclick::runShellCommand(command, &tap_error) != 0) {
+        if (++tap_failures >= 5) {
+          final_state = "error";
+          final_message = "tap failed: " + tap_error;
+          break;
+        }
+        sendEvent(makeEventJson("tap_error", taps_.load(), scans, settings.max_tap,
+                                click.rule_name, click.text, click.score, click.x, click.y,
+                                tap_error, ""));
+        if (!waitMs(retry_ms)) break;
+        continue;
+      }
+      tap_failures = 0;
+      const int taps = taps_.fetch_add(1) + 1;
+      sendEvent(makeEventJson("tap", taps, scans, settings.max_tap, click.rule_name, click.text,
+                              click.score, click.x, click.y, "", ""));
+      if (settings.max_tap > 0 && taps >= settings.max_tap) {
+        final_message = "max_tap reached";
+        break;
+      }
+      if (!waitMs(click.wait_ms)) break;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (final_message.empty() && stop_requested_) final_message = "stopped";
+      running_.store(false);
+    }
+    sendEvent(makeEventJson(final_state, taps_.load(), scans_.load(), settings.max_tap, "", "",
+                            -1.0, -1, -1, final_message, path));
+  }
+
+  OcrRunner* runner_;
+  std::string default_path_;
+  mutable std::mutex mutex_;
+  std::condition_variable cv_;
+  std::thread thread_;
+  std::shared_ptr<autoclick::RuleSet> rules_;
+  std::string path_;
+  EventSender sender_;
+  std::atomic<bool> running_{false};
+  std::atomic<int> taps_{0};
+  std::atomic<int> scans_{0};
+  bool stop_requested_ = false;
+};
 
 // Runs `am <args...>` in a child process with stdio redirected to /dev/null.
 // Only possible on Android (where /system/bin/am exists); returns true when
@@ -406,6 +680,7 @@ bool launchBridgeService() {
 int runDaemon(const std::string& socket_name, bool auto_start) {
   installSignalHandlers();
   OcrRunner runner;
+  AutoClickManager auto_click(&runner, kRulesFilePrivate);
   bool waiting_reported = false;
   bool launch_attempted = false;
   std::chrono::steady_clock::time_point last_launch;
@@ -436,11 +711,21 @@ int runDaemon(const std::string& socket_name, bool auto_start) {
 
     waiting_reported = false;
     launch_attempted = false;
-    if (!sendLine(fd, kHelloLine)) {
+
+    std::mutex send_mutex;
+    auto send_reply = [&](const std::string& line) -> bool {
+      std::lock_guard<std::mutex> lock(send_mutex);
+      return sendLine(fd, line);
+    };
+    if (!send_reply(kHelloLine)) {
       ::close(fd);
       sleepMs(500);
       continue;
     }
+    auto_click.setSender([&](const std::string& line) -> bool {
+      std::lock_guard<std::mutex> lock(send_mutex);
+      return sendLine(fd, line);
+    });
 
     LineReader reader(fd);
     bool alive = true;
@@ -453,7 +738,27 @@ int runDaemon(const std::string& socket_name, bool auto_start) {
       if (command.empty()) continue;
 
       if (command == "PING") {
-        alive = sendLine(fd, "PONG");
+        alive = send_reply("PONG");
+      } else if (command == "AUTOCLICK" || command.rfind("AUTOCLICK ", 0) == 0) {
+        const std::string arg =
+            command.size() > 9 ? trim(command.substr(9)) : std::string();
+        std::string reply;
+        if (arg == "STOP") {
+          auto_click.stop();
+          std::ostringstream out;
+          out << "OK {\"state\":\"stopped\",\"taps\":" << auto_click.taps()
+              << ",\"scans\":" << auto_click.scans() << "}";
+          reply = out.str();
+        } else {
+          std::string info;
+          std::string error;
+          if (auto_click.start(arg, &info, &error)) {
+            reply = "OK " + info;
+          } else {
+            reply = "ERR " + oneLine(error);
+          }
+        }
+        alive = send_reply(reply);
       } else if (command == "CAPTURE" || command.rfind("CAPTURE ", 0) == 0) {
         const std::string image_path =
             command.size() > 8 ? trim(command.substr(8)) : std::string();
@@ -470,12 +775,17 @@ int runDaemon(const std::string& socket_name, bool auto_start) {
         } catch (const std::exception& error) {
           response = "ERR " + oneLine(error.what()) + "\n";
         }
-        alive = writeAll(fd, response.data(), response.size());
+        {
+          std::lock_guard<std::mutex> lock(send_mutex);
+          alive = writeAll(fd, response.data(), response.size());
+        }
       } else {
-        alive = sendLine(fd, "ERR unknown command");
+        alive = send_reply("ERR unknown command");
       }
     }
 
+    auto_click.clearSender();
+    auto_click.stop();
     ::close(fd);
     if (!g_stop) sleepMs(1000);
   }

@@ -48,6 +48,7 @@ struct Rule {
   std::string match = "exact";  // exact | contains | prefix | regex
   double min_score = 0.0;       // only items with score >= min_score qualify
   int wait_ms = -1;             // delay after a tap; -1 = use settings.interval_ms
+  bool enabled = true;          // disabled rules are skipped
 };
 
 struct Click {

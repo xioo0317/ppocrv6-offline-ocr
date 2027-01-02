@@ -143,6 +143,24 @@ int main() {
         "defaults load failed: " + error);
   check(defaults.settings().interval_ms == 500 && defaults.settings().max_tap == 10,
         "default settings mismatch");
+  check(defaults.rules()[0].enabled, "rules should be enabled by default");
+
+  std::cout << "5b) disabled rules are skipped\n";
+  autoclick::RuleSet toggled;
+  check(toggled.loadJson(R"JSON({
+    "rules": [
+      { "name": "off", "text": "A", "enabled": false },
+      { "name": "on", "text": "B", "enabled": true }
+    ]
+  })JSON",
+                         &error),
+        "toggled load failed: " + error);
+  check(!toggled.match({makeItem("A", 1.0, 0, 0, 10, 10)}, &hit),
+        "disabled rule must not match");
+  check(toggled.match({makeItem("B", 1.0, 0, 0, 10, 10)}, &hit) && hit.rule_name == "on",
+        "enabled rule should match");
+  check(!toggled.loadJson(R"JSON({"rules":[{"text":"x","enabled":"yes"}]})JSON", &error),
+        "non-boolean enabled should fail");
 
   std::cout << "6) invalid configurations are rejected\n";
   autoclick::RuleSet bad;

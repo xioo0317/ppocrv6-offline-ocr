@@ -38,7 +38,7 @@ src/ocr.cpp                  # 流程编排、阈值过滤、JSON 序列化
 src/main.cpp                 # 命令行入口
 src/ocr_main.cpp             # 单文件版 ocr（仅守护进程模式，无命令行参数）
 src/auto_click.h             # 自动点击规则接口（规则结构、匹配、shell 点击命令）
-src/auto_click.cpp           # 轻量 JSON 解析、规则匹配、识别框中心点、sh -c 模拟点击（预留，待接 socket）
+src/auto_click.cpp           # 轻量 JSON 解析、规则匹配（支持 enabled 开关）、识别框中心点、sh -c 模拟点击
 models/                      # 两个 ONNX 权重 + ppocrv6_dict.txt + MODEL_SOURCES.md
 scripts/download_models.sh   # 下载并校验模型
 scripts/fetch_onnxruntime.sh # 下载 ONNX Runtime C++ 预编译包
@@ -200,7 +200,16 @@ adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr -
 
 **默认行为（无参数）= 守护进程**：启动后连接 Android 桥接 APK 创建的抽象命名空间 socket `@ocr_bridge`，发送 `HELLO ocr/1` 后常驻后台等待指令。**启动时不截图、不推理**；只有收到 APK 发来的 `CAPTURE` 指令时才执行 `screencap -p` 截图并运行 DET → 裁剪 → REC → 合并，把结果写回 APK（同时尽力写入 `/sdcard/ocr_result.json`）。APK 服务未启动或中途断开时每秒重连；收到 SIGINT/SIGTERM 退出。正常时不向标准输出打印任何内容（没有 `--help` 文本），诊断信息只写 stderr。
 
-**无任何命令行参数（v1.5.0 起）**：`--once`、文件模式、`--socket`、`--no-autostart`、`--rules` 等参数入口已全部删除，`main()` 固定以默认配置进入守护进程。后续新功能统一通过抽象命名空间 `@ocr_bridge` 的指令下发（暂未实现）。`src/auto_click.*` 规则模块代码保留在仓库中（含单元测试），等待后续通过 socket 指令接入。
+**无任何命令行参数（v1.5.0 起）**：`--once`、文件模式、`--socket`、`--no-autostart`、`--rules` 等参数入口已全部删除，`main()` 固定以默认配置进入守护进程；功能统一通过抽象命名空间 `@ocr_bridge` 的指令下发。
+
+**规则自动点击（v1.6.0 起，`AUTOCLICK` 指令）**：APK 的“操作”页把规则配置保存到应用私有目录
+`/data/user/0/com.ocr.bridge/files/rules.json`（路径不可用时会尝试 `/data/data/com.ocr.bridge/files/rules.json`），
+root 端 `ocr` 收到 `AUTOCLICK` 后读取该文件并启动后台规则循环：截图 → DET/REC → 按配置顺序匹配第一条启用规则 →
+用识别框中心点执行 `settings.tap_command`（默认 `input tap {x} {y}`，经 `sh -c`）→ 按规则 `wait_ms` 或
+`settings.interval_ms` 间隔继续，直到 `settings.max_tap` 次点击（0 为不限）、收到 `AUTOCLICK STOP` 或连接断开。
+规则支持 `enabled: false` 跳过；每次 `AUTOCLICK` 重新读取文件，APK 保存后即时生效。循环在独立工作线程运行，
+运行期间 `PING`、`CAPTURE` 与 `AUTOCLICK STOP` 仍可响应；状态变化以 `EVENT <单行 JSON>` 主动上报（running / scan /
+tap / stopped / error 等）。协议中的 `AUTOCLICK [rules-path]` 支持可选路径（用于测试），APK 不传路径使用默认私有目录。
 
 **APK 被系统杀掉后的自动拉起**：守护进程连不上 `@ocr_bridge` 时，默认最多每 5 秒执行一次
 ```
@@ -217,8 +226,12 @@ adb shell "cd /data/local/tmp/ppocrv6 && LD_LIBRARY_PATH=lib ./bin/ppocrv6_ocr -
 | ocr 端 → APK | `PONG` | 心跳响应 |
 | APK → ocr 端 | `CAPTURE` | 截图并识别；结果同时尽力写入 `/sdcard/ocr_result.json` |
 | APK → ocr 端 | `CAPTURE <图片路径>` | 识别指定图片（调试/测试用，不截图） |
-| ocr 端 → APK | `OK <单行 JSON>` | 识别成功，JSON 字段与文件格式一致（`image/width/height/elapse_ms/count/results`） |
-| ocr 端 → APK | `ERR <单行错误信息>` | 识别失败、图片无法打开、未知指令等 |
+| APK → ocr 端 | `AUTOCLICK` | 从应用私有目录读取 `rules.json` 并启动规则自动点击循环 |
+| APK → ocr 端 | `AUTOCLICK <规则路径>` | 从指定路径读取规则并启动（调试/测试用） |
+| APK → ocr 端 | `AUTOCLICK STOP` | 停止正在运行的规则循环，返回当前点击/扫描计数 |
+| ocr 端 → APK | `EVENT <单行 JSON>` | 自动点击循环的异步状态（`event/state/taps/scans/max_tap/rule/text/x/y/message`） |
+| ocr 端 → APK | `OK <单行 JSON>` | 识别成功，JSON 字段与文件格式一致（`image/width/height/elapse_ms/count/results`）；`AUTOCLICK` 成功则返回 `state/rules/enabled_rules/interval_ms/max_tap/tap_command/path` |
+| ocr 端 → APK | `ERR <单行错误信息>` | 识别失败、图片无法打开、规则文件读取/校验失败、未知指令等 |
 
 APK 侧实现与 root 端启动说明见配套仓库
 [`ppocrv6-ocr-bridge`](https://github.com/xioo0317/ppocrv6-ocr-bridge)（APK 不内嵌 `ocr`，`ocr` 单独推送运行）。
@@ -228,7 +241,9 @@ APK 侧实现与 root 端启动说明见配套仓库
 adb push ocr /data/local/tmp/ocr
 adb shell chmod 755 /data/local/tmp/ocr
 adb shell su -c 'nohup /data/local/tmp/ocr >/dev/null 2>&1 &'
-# 之后在 APK 中点击“截图并识别”，由 APK 发送 CAPTURE 指令触发截图与推理
+# 之后在 APK 中点击“截图并识别”，由 APK 发送 CAPTURE 指令触发截图与推理；
+# 在 APK 的“操作”页编辑并保存规则后点击“开始操作”，APK 保存
+# /data/user/0/com.ocr.bridge/files/rules.json 并发送 AUTOCLICK 指令
 ```
 
 构建步骤（一次性）：
@@ -308,7 +323,8 @@ CI 会缓存 OpenCV 源码包与静态构建结果（key 含脚本哈希与 ABI�
 - **功能**：`tests/test_ocr.cpp` 校验 19 项文字全部返回、首行内容、"合计金额"/"Confidential" 存在、坐标不越界、置信度在 0~1、空白图返回 0 项、JSON 含 `text/score/box`。
 - **性能**：单次 `run()` 约 **0.44 s**，CLI 端到端（含模型加载）约 **0.65 s**，与 RapidOCR 3.10.1 同配置的 0.41~0.45 s 持平。
 - **单文件版 `ocr`（Android arm64-v8a）**：在 qemu-user（bionic linker64 + Android 7.0 系统库）下运行文件模式 `ocr tests/sample_zh.png /tmp/out.json`，19 项文字与桌面版参考输出**完全一致**，分数差 0、坐标差 0；ELF 仅 NEEDED `liblog/libdl/libm/libc`，16 KB 对齐，无任何额外 .so 或模型文件。守护进程模式在 qemu 下验证了 `HELLO ocr/1` → `PING/PONG` → `CAPTURE <图片>` 返回 `OK <单行 JSON>`、未知指令/图片不存在返回 `ERR`、对端断开后自动重连、空闲时收到 SIGTERM 退出。
-- **自动点击规则模块**：host 单元测试 `test_auto_click.cpp` 覆盖规则 JSON 解析（含中文文本）、`exact/contains/prefix/regex`、`min_score` 阈值、规则顺序与最高分优先、四点中心计算（含倾斜框）、`{x}/{y}` 替换、非法配置拒绝与 `sh -c` 执行及退出码（模块保留，当前无命令行入口）。
+- **自动点击规则模块**：host 单元测试 `test_auto_click.cpp` 覆盖规则 JSON 解析（含中文文本、`enabled` 开关默认 true 与非法类型拒绝）、`exact/contains/prefix/regex`、`min_score` 阈值、规则顺序与最高分优先、停用规则跳过、四点中心计算（含倾斜框）、`{x}/{y}` 替换、非法配置拒绝与 `sh -c` 执行及退出码。
+- **`AUTOCLICK` 协议与全流程（v1.6.0）**：qemu（Android arm64 `ocr`）验证 `AUTOCLICK`（默认私有目录不存在时返回 `ERR ... rules.json`）、非法规则文件返回 `ERR`、`OK` 与 `EVENT` 上报；Linux 原生构建（同一份 `ocr_main.cpp` + 内嵌模型）配合模拟 `screencap` 完整执行 `AUTOCLICK`：识别截图中的 `OCR` 文本 → 跳过停用规则命中启用规则“点OCR” → 计算中心点 → `sh -c` 执行点击命令写出坐标 → `max_tap` 达成后 `EVENT stopped`；另验证 `max_tap: 0` 长时间等待时 `AUTOCLICK STOP` 立即返回 `OK {"state":"stopped","taps":1,"scans":1}` 且 `PING` 仍可用。
 - **与 RapidOCR 3.10.1（同权重、同后处理参数）逐项对照**：
   - 19/19 条文本完全一致；
   - 坐标最大偏差 1 px；

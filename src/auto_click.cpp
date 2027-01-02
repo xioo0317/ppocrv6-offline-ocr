@@ -415,6 +415,10 @@ bool RuleSet::loadJson(const std::string& json, std::string* error) {
       if (!readInt(*v, where + ".wait_ms", &rule.wait_ms, &failure)) return fail(failure);
       if (rule.wait_ms < 0) return fail(where + ".wait_ms must be >= 0");
     }
+    if (const JsonValue* v = entry.find("enabled")) {
+      if (v->type != JsonValue::kBool) return fail(where + ".enabled must be a boolean");
+      rule.enabled = v->boolean;
+    }
 
     std::regex compiled;
     bool has_regex = false;
@@ -442,6 +446,7 @@ bool RuleSet::match(const std::vector<Item>& items, Click* click) const {
   const Impl& impl = *impl_;
   for (std::size_t r = 0; r < impl.rules.size(); ++r) {
     const Rule& rule = impl.rules[r];
+    if (!rule.enabled) continue;
     const Item* best = nullptr;
     for (const Item& item : items) {
       if (item.score + 1e-9 < rule.min_score) continue;
