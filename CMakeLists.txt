@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(ppocrv6_offline_ocr VERSION 1.3.0 LANGUAGES CXX)
+project(ppocrv6_offline_ocr VERSION 1.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -136,6 +136,7 @@ if(PPOCRV6_BUILD_OCR)
                  ${CMAKE_CURRENT_BINARY_DIR}/embedded_models.S @ONLY)
   add_executable(ocr
     src/ocr_main.cpp
+    src/auto_click.cpp
     src/det.cpp
     src/rec.cpp
     src/ocr.cpp
@@ -189,6 +190,11 @@ if(PPOCRV6_BUILD_TESTS)
   set_target_properties(ppocrv6_ocr_test PROPERTIES BUILD_RPATH "${PPOCRV6_BUILD_RPATH}")
   add_test(NAME ocr_sample COMMAND ppocrv6_ocr_test
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+  add_executable(ppocrv6_auto_click_test tests/test_auto_click.cpp src/auto_click.cpp)
+  target_include_directories(ppocrv6_auto_click_test PRIVATE src)
+  target_compile_options(ppocrv6_auto_click_test PRIVATE -Wall -Wextra)
+  add_test(NAME auto_click COMMAND ppocrv6_auto_click_test)
 endif()
 
 # ---------------------------------------------------------------------------
